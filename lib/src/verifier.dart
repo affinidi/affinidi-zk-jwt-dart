@@ -30,23 +30,26 @@ Map<String, dynamic> _invalid(String error) => <String, dynamic>{
 
 /// Verifies a ZK-JWT [presentation].
 ///
-/// [verifyFunction] checks the issuer JWT signature. When the presentation
-/// carries zero-knowledge proofs, provide [pullVkeyFunction] and
-/// [verifyZkproof] to validate them against their verification keys.
+/// [verifyFunction] checks the issuer JWT signature.
+///
+/// Zero-knowledge proofs are verified fail-closed: a presentation that carries
+/// one or more zk-proofs is rejected unless [pullVkeyFunction],
+/// [verifyZkproof] and [trustedVkeys] are all supplied, and every proof
+/// verifies. A presentation without zk-proofs needs none of them.
 ///
 /// The `verificationKeyRefernce` inside a zk-proof is chosen by the holder, so
-/// a malicious holder could point it at a vkey for a trivial circuit that
-/// accepts any input. To defend against this, pass [trustedVkeys]: a map from
-/// claim name to the set of `verificationKeyRefernce` values the verifier
-/// trusts for that claim. When provided, any zk-proof whose claim name is
-/// absent from the map, or whose reference is not in the allowed set, is
-/// rejected before the key is pulled. When omitted, no allowlist is enforced
-/// (backwards compatible) and trust is delegated entirely to
-/// [pullVkeyFunction]/[verifyZkproof].
+/// a malicious holder could point it at a vkey for a weaker or trivial
+/// circuit. [trustedVkeys] maps each claim name to the set of
+/// `verificationKeyRefernce` values the verifier accepts for that claim; any
+/// zk-proof whose claim name is absent from the map, or whose reference is
+/// not in the allowed set, is rejected before the key is pulled.
+/// [pullVkeyFunction] should resolve a reference only from a source the
+/// verifier controls (never a holder-supplied path or URL).
 ///
 /// Returns a map with `valid`; on success it also includes `claims`,
-/// `payload`, `header`, `zkproofs`, and `zkproofsValidatedAgainstVkey`. On
-/// failure it includes an `error` message.
+/// `payload`, `header`, `zkproofs`, and `zkproofsValidatedAgainstVkey`
+/// (`true` only when at least one zk-proof was present and every one
+/// verified). On failure it includes an `error` message.
 Future<Map<String, dynamic>> verifyPresentation(
   String presentation,
   VerifyFunction verifyFunction, {
@@ -127,6 +130,22 @@ Future<Map<String, dynamic>> verifyPresentation(
     }
   }
 
+  final hasZkproofs = zkproofs.any((p) => p.trim().isNotEmpty);
+  if (hasZkproofs) {
+    if (pullVkeyFunction == null || verifyZkproof == null) {
+      return _invalid(
+        'Presentation carries zkproofs but pullVkeyFunction and '
+        'verifyZkproof were not both supplied to verify them',
+      );
+    }
+    if (trustedVkeys == null) {
+      return _invalid(
+        'Presentation carries zkproofs but no trustedVkeys allowlist was '
+        'supplied to pin their verification keys',
+      );
+    }
+  }
+
   final decodedZkproofs = <Map<String, dynamic>>[];
   for (final encodedZkproof in zkproofs) {
     if (encodedZkproof.trim().isEmpty) {
@@ -173,15 +192,14 @@ Future<Map<String, dynamic>> verifyPresentation(
         );
       }
 
-      if (trustedVkeys != null) {
-        final reference = zkproof['verificationKeyRefernce'] as String;
-        final allowed = trustedVkeys[claimName];
-        if (allowed == null || !allowed.contains(reference)) {
-          return _invalid(
-            'Untrusted verification key reference "$reference" for claim '
-            '"$claimName"',
-          );
-        }
+      // Non-null whenever a zkproof is present (checked above).
+      final reference = zkproof['verificationKeyRefernce'] as String;
+      final allowed = trustedVkeys![claimName];
+      if (allowed == null || !allowed.contains(reference)) {
+        return _invalid(
+          'Untrusted verification key reference "$reference" for claim '
+          '"$claimName"',
+        );
       }
 
       decodedZkproofs.add(zkproof);
@@ -206,9 +224,12 @@ Future<Map<String, dynamic>> verifyPresentation(
     }
   }
 
-  if (decodedZkproofs.isNotEmpty &&
-      pullVkeyFunction != null &&
-      verifyZkproof != null) {
+  if (decodedZkproofs.isNotEmpty) {
+    // Both callbacks are non-null whenever a zkproof is present (checked
+    // above); re-checked here so a future refactor cannot reopen a skip path.
+    if (pullVkeyFunction == null || verifyZkproof == null) {
+      return _invalid('Zkproofs present but cannot be verified');
+    }
     for (final decodedZkproof in decodedZkproofs) {
       final reference = decodedZkproof['verificationKeyRefernce'] as String;
       final Map<String, dynamic> vkey;
