@@ -5,7 +5,10 @@ on:
       - main
 jobs:
   dart-pipeline:
-    uses: affinidi/pipeline-dart/.github/workflows/release.yaml@feat/dart_template
+    # Pinned to a commit: a branch ref would let anyone who can move it run
+    # with this repo's secrets. The called workflow declares no `secrets:`
+    # block, so an explicit list is not accepted; keep `inherit` until it does.
+    uses: affinidi/pipeline-dart/.github/workflows/release.yaml@749ff543701eaff01796169ec8787aed95acbdb8 # feat/dart_template
     secrets: inherit
     with:
       dry-run: true
