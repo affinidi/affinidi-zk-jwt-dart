@@ -355,6 +355,7 @@ Base64url encoding follows RFC 4648 Section 5:
    - For each disclosure, compute digest
    - Verify digest is in `_sd` array
 4. Verify zk-proofs (if present):
+   - If any zk-proof is present and the verifier has not supplied `pullVkeyFunction`, `verifyZkproof` and a `trustedVkeys` allowlist, reject the presentation (fail closed)
    - For each zk-proof:
      - Decode base64url to get zk-proof object
      - Validate structure (proof, publicSignals, verificationKeyRefernce, claimName)
@@ -363,6 +364,7 @@ Base64url encoding follows RFC 4648 Section 5:
        - Hash claimName with SHA-256
        - Apply field reduction
        - Compare with `publicSignals[1]`
+     - Reject if `verificationKeyRefernce` is not in `trustedVkeys[claimName]`
      - Retrieve verification key using `pullVkeyFunction`
      - Verify proof using verification key
 5. Extract disclosed claims
@@ -396,8 +398,8 @@ Each zk-proof MUST contain:
    - `publicSignals[2+]`: Additional public signals from circuit
 
 3. **verificationKeyRefernce**: Reference to verification key
-   - Format: String (path, URI, or identifier)
-   - Used by verifier to retrieve verification key
+   - Format: String identifier
+   - Chosen by the holder, so untrusted: the verifier MUST accept it only if it is in the verifier's allowlist for `claimName` (see Section 8.3)
 
 4. **claimName**: Claim name this proof is for
    - Format: String
@@ -431,11 +433,13 @@ This ensures the proof is cryptographically bound to the correct claim name.
 
 The verifier MUST:
 
-1. Validate zk-proof structure
-2. Verify digest is in `_sd` array
-3. Validate claim name matches `publicSignals[1]`
-4. Retrieve verification key using `pullVkeyFunction(verificationKeyRefernce)`
-5. Verify proof using Groth16 verification:
+1. Reject the presentation if it carries zk-proofs and the verifier cannot verify them (no `pullVkeyFunction`, `verifyZkproof` or `trustedVkeys`). A zk-proof MUST NOT be returned as part of a valid result without being cryptographically verified.
+2. Validate zk-proof structure
+3. Verify digest is in `_sd` array
+4. Validate claim name matches `publicSignals[1]`
+5. Verify `verificationKeyRefernce` is in `trustedVkeys[claimName]`
+6. Retrieve verification key using `pullVkeyFunction(verificationKeyRefernce)`
+7. Verify proof using Groth16 verification:
    ```
    isValid = groth16.verify(vkey, publicSignals, proof)
    ```
@@ -525,9 +529,13 @@ digest <== digestCreator.digest;
 - Verifiers MUST verify all digests are in `_sd` array
 
 **Key Management:**
-- Verification keys MUST be retrieved from trusted sources
+- The verifier MUST pin, per claim name, the set of `verificationKeyRefernce` values it accepts (`trustedVkeys`). Otherwise a holder can substitute the key of a weaker circuit
+- Verification keys MUST be retrieved from trusted sources the verifier controls. `pullVkeyFunction` MUST NOT treat the reference as a filesystem path or fetch it as a URL
 - `pullVkeyFunction` SHOULD validate key authenticity
 - Keys SHOULD be cached to reduce network requests
+
+**Presentation Binding:**
+- The verifier does not check `exp`, `nbf`, `aud`, a nonce, or holder binding. Applications that need freshness or audience restriction MUST enforce them (see Replay Attacks in Section 8.2)
 
 ### 8.4 Known Limitations
 
@@ -647,7 +655,7 @@ const zkproof = {
     '17607637524244224956629064735546113560149173604247052441849176260111677124046', // claimNameDigest
     '500000' // compareValue
   ],
-  verificationKeyRefernce: '/path/to/GreaterThen.groth16.vkey.json',
+  verificationKeyRefernce: 'GreaterThen.groth16.v1',
   claimName: 'balance'
 }
 
@@ -664,13 +672,17 @@ const presentation = await createPresentation(
 ### 10.4 Verification
 
 ```javascript
-const pullVkeyFunction = async (vkeyPath) => {
-  const vkeyContent = fs.readFileSync(vkeyPath, 'utf8')
-  return JSON.parse(vkeyContent)
+// Verifier-controlled registry: references are looked up, never used as
+// paths or URLs.
+const vkeyRegistry = {
+  'GreaterThen.groth16.v1': greaterThenVkey
 }
 
 const verification = await verifyPresentation(presentation, verifyJWT, {
-  pullVkeyFunction
+  trustedVkeys: { balance: new Set(['GreaterThen.groth16.v1']) },
+  pullVkeyFunction: async (reference) => vkeyRegistry[reference],
+  verifyZkproof: (vkey, publicSignals, proof) =>
+    groth16.verify(vkey, publicSignals, proof)
 })
 
 // Result:

@@ -136,11 +136,13 @@ final presentationWithProof = await createPresentation(
 
 ### 3. Verifier: Verify a Presentation
 
+`verifyJwt` must check the issuer's signature with the issuer's public key
+(for example ES256 or EdDSA), and pin the expected `alg`. Never accept a
+token just because it has three parts.
+
 ```dart
-Future<bool> verifyJwt(String jwt) async {
-  // Replace with real signature verification.
-  return jwt.split('.').length == 3;
-}
+Future<bool> verifyJwt(String jwt) =>
+    myJwsVerifier.verify(jwt, issuerPublicKey, algorithm: 'ES256');
 
 final result = await verifyPresentation(presentation, verifyJwt);
 
@@ -150,17 +152,34 @@ if (result['valid'] == true) {
 }
 ```
 
-To also validate attached zero-knowledge proofs, supply `pullVkeyFunction` and `verifyZkproof`:
+Zero-knowledge proofs are verified fail-closed. A presentation that carries
+zk-proofs is rejected unless you supply `pullVkeyFunction`, `verifyZkproof` and
+`trustedVkeys`, and every proof verifies:
 
 ```dart
 final result = await verifyPresentation(
   presentation,
   verifyJwt,
-  pullVkeyFunction: (reference) async => loadVerificationKey(reference),
+  // Claim name -> verification-key references this verifier accepts for it.
+  trustedVkeys: <String, Set<String>>{
+    'balance': <String>{'vkey-balance-threshold'},
+  },
+  // Resolve references only from a registry you control, never from a
+  // holder-supplied path or URL.
+  pullVkeyFunction: (reference) async => myVkeyRegistry[reference]!,
   verifyZkproof: (vkey, publicSignals, proof) async =>
       myGroth16Verifier.verify(vkey, publicSignals, proof),
 );
+
+if (result['valid'] == true &&
+    result['zkproofsValidatedAgainstVkey'] == true) {
+  // Every attached proof verified against a trusted key.
+}
 ```
+
+The verifier does not check `exp`, `nbf`, `aud`, a nonce, or holder binding.
+A presentation is not signed by the holder, so it can be replayed. Enforce
+those checks in your application when you need them.
 
 ## Testing & Native Symbols
 

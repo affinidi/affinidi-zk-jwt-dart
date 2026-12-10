@@ -43,7 +43,8 @@ Future<Uint8List> _mockSign(String data) async {
   return Uint8List.fromList(sha256.convert(utf8.encode(data)).bytes);
 }
 
-// Demo-only verification: a real verifier checks the issuer signature.
+// DEMO ONLY - INSECURE: accepts any three-part token. A real verifier checks
+// the issuer signature against the issuer's public key with a pinned `alg`.
 Future<bool> _mockVerify(String jwt) async => jwt.split('.').length == 3;
 
 Future<void> main() async {
@@ -109,4 +110,20 @@ Future<void> main() async {
   print(
     const JsonEncoder.withIndent('  ').convert(claimThresholdCircuitInputs),
   );
+
+  // 5. Verifying a presentation that carries the resulting proof. Proofs are
+  // verified fail-closed: without all three zk options the presentation is
+  // rejected. Pin the accepted vkey per claim, resolve it from a registry you
+  // control, and verify with a real Groth16 verifier:
+  //
+  //   final result = await verifyPresentation(
+  //     presentationWithProof,
+  //     verifyIssuerSignature,
+  //     trustedVkeys: {'balance': {'ClaimThreshold.vkey'}},
+  //     pullVkeyFunction: (ref) async => vkeyRegistry[ref]!,
+  //     verifyZkproof: (vkey, signals, proof) =>
+  //         groth16.verify(vkey, signals, proof),
+  //   );
+  //   final ok = result['valid'] == true &&
+  //       result['zkproofsValidatedAgainstVkey'] == true;
 }
