@@ -4,6 +4,7 @@ import 'dart:typed_data';
 import 'package:test/test.dart';
 import 'package:zk_jwt/src/core.dart';
 import 'package:zk_jwt/src/hash.dart';
+import 'package:zk_jwt/src/verifier.dart';
 
 void main() {
   group('base64url', () {
@@ -202,6 +203,134 @@ void main() {
       final digest = BigInt.parse(inputs['claimNameDigest']!);
       expect(digest, greaterThanOrEqualTo(BigInt.zero));
       expect(digest, lessThan(prime));
+    });
+  });
+
+  group('verifyPresentation registered claims', () {
+    // Presentations without disclosures or zk-proofs, so no Poseidon hashing
+    // is needed.
+    final now = DateTime.utc(2026, 1, 1);
+    final nowSeconds = now.millisecondsSinceEpoch ~/ 1000;
+
+    String jwt(
+      Map<String, dynamic> claims, {
+      Map<String, dynamic> header = const {'alg': 'ES256', 'typ': 'zk+jwt'},
+    }) {
+      String part(Map<String, dynamic> m) =>
+          base64urlEncode(Uint8List.fromList(utf8.encode(jsonEncode(m))));
+      return '${part(header)}.'
+          '${part({'_sd': <String>[], '_sd_alg': 'poseidon-v1', ...claims})}.'
+          'c2ln';
+    }
+
+    Future<bool> acceptSignature(String _) async => true;
+
+    Future<Map<String, dynamic>> verify(
+      String token, {
+      String? expectedAudience,
+      Set<String>? allowedAlgorithms,
+      Duration clockSkew = Duration.zero,
+    }) => verifyPresentation(
+      token,
+      acceptSignature,
+      expectedAudience: expectedAudience,
+      allowedAlgorithms: allowedAlgorithms,
+      now: now,
+      clockSkew: clockSkew,
+    );
+
+    test('accepts a token inside its validity window', () async {
+      final result = await verify(
+        jwt({'exp': nowSeconds + 60, 'nbf': nowSeconds - 60}),
+      );
+      expect(result['valid'], isTrue);
+    });
+
+    test('accepts a token without exp, nbf or aud', () async {
+      expect((await verify(jwt({})))['valid'], isTrue);
+    });
+
+    test('rejects an expired token', () async {
+      final result = await verify(jwt({'exp': nowSeconds}));
+      expect(result['valid'], isFalse);
+      expect(result['error'], 'JWT has expired');
+    });
+
+    test('rejects a token that is not yet valid', () async {
+      final result = await verify(jwt({'nbf': nowSeconds + 1}));
+      expect(result['valid'], isFalse);
+      expect(result['error'], 'JWT is not yet valid');
+    });
+
+    test('applies clockSkew to exp and nbf', () async {
+      const skew = Duration(seconds: 30);
+      expect(
+        (await verify(jwt({'exp': nowSeconds - 10}), clockSkew: skew))['valid'],
+        isTrue,
+      );
+      expect(
+        (await verify(jwt({'nbf': nowSeconds + 10}), clockSkew: skew))['valid'],
+        isTrue,
+      );
+    });
+
+    test('rejects exp and nbf that are not numbers', () async {
+      expect((await verify(jwt({'exp': 'tomorrow'})))['valid'], isFalse);
+      expect((await verify(jwt({'nbf': true})))['valid'], isFalse);
+    });
+
+    test('checks aud only when an expected audience is given', () async {
+      final token = jwt({'aud': 'verifier-a'});
+      expect((await verify(token))['valid'], isTrue);
+      expect(
+        (await verify(token, expectedAudience: 'verifier-a'))['valid'],
+        isTrue,
+      );
+      final other = await verify(token, expectedAudience: 'verifier-b');
+      expect(other['valid'], isFalse);
+      expect(other['error'], 'JWT audience does not match');
+    });
+
+    test('accepts an aud list that contains the expected audience', () async {
+      final token = jwt({
+        'aud': <String>['verifier-a', 'verifier-b'],
+      });
+      expect(
+        (await verify(token, expectedAudience: 'verifier-b'))['valid'],
+        isTrue,
+      );
+    });
+
+    test('rejects a missing aud when an audience is expected', () async {
+      expect(
+        (await verify(jwt({}), expectedAudience: 'verifier-a'))['valid'],
+        isFalse,
+      );
+    });
+
+    test('rejects alg none even when the signature callback accepts', () async {
+      for (final alg in ['none', 'NONE', '']) {
+        final result = await verify(
+          jwt({}, header: {'alg': alg, 'typ': 'zk+jwt'}),
+        );
+        expect(result['valid'], isFalse, reason: alg);
+      }
+      expect(
+        (await verify(jwt({}, header: {'typ': 'zk+jwt'})))['valid'],
+        isFalse,
+      );
+    });
+
+    test('enforces allowedAlgorithms when given', () async {
+      final token = jwt({});
+      expect(
+        (await verify(token, allowedAlgorithms: {'ES256'}))['valid'],
+        isTrue,
+      );
+      expect(
+        (await verify(token, allowedAlgorithms: {'EdDSA'}))['valid'],
+        isFalse,
+      );
     });
   });
 }

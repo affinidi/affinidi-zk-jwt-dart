@@ -177,9 +177,24 @@ if (result['valid'] == true &&
 }
 ```
 
-The verifier does not check `exp`, `nbf`, `aud`, a nonce, or holder binding.
-A presentation is not signed by the holder, so it can be replayed. Enforce
-those checks in your application when you need them.
+The verifier rejects an issuer JWT whose header `alg` is missing or `none`,
+or, when you pass `allowedAlgorithms`, not in that set. It also rejects a JWT
+whose `exp` has passed or whose `nbf` is still in the future, and, when you
+pass `expectedAudience`, one whose `aud` does not contain it:
+
+```dart
+final result = await verifyPresentation(
+  presentation,
+  verifyJwt,
+  allowedAlgorithms: {'ES256'},
+  expectedAudience: 'https://verifier.example',
+  clockSkew: const Duration(seconds: 30),
+);
+```
+
+A presentation is not signed by the holder, so it can still be replayed to the
+same audience until it expires. Use a nonce or holder binding in your protocol
+when that matters.
 
 ## Testing & Native Symbols
 

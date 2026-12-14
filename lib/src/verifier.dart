@@ -46,6 +46,21 @@ Map<String, dynamic> _invalid(String error) => <String, dynamic>{
 /// [pullVkeyFunction] should resolve a reference only from a source the
 /// verifier controls (never a holder-supplied path or URL).
 ///
+/// The issuer JWT is also checked before it is trusted:
+/// - its header `alg` must be present and not `none`, and, when
+///   [allowedAlgorithms] is given, one of those values. [verifyFunction]
+///   should still verify the signature with an algorithm it pins itself.
+/// - `exp` and `nbf`, when present, must be NumericDate values, and the token
+///   is rejected once `exp` has passed or while `nbf` is still in the future.
+///   [now] defaults to the current UTC time, and [clockSkew] widens both
+///   bounds.
+/// - when [expectedAudience] is given, `aud` (a string or a list of strings)
+///   must contain it.
+///
+/// A presentation is not signed by the holder, so nothing here prevents
+/// replay to the same audience before `exp`; use a nonce or holder binding
+/// in the surrounding protocol when that matters.
+///
 /// Returns a map with `valid`; on success it also includes `claims`,
 /// `payload`, `header`, `zkproofs`, and `zkproofsValidatedAgainstVkey`
 /// (`true` only when at least one zk-proof was present and every one
@@ -56,6 +71,10 @@ Future<Map<String, dynamic>> verifyPresentation(
   PullVkeyFunction? pullVkeyFunction,
   VerifyZkproofFunction? verifyZkproof,
   Map<String, Set<String>>? trustedVkeys,
+  Set<String>? allowedAlgorithms,
+  String? expectedAudience,
+  DateTime? now,
+  Duration clockSkew = Duration.zero,
 }) async {
   var zkproofsValidatedAgainstVkey = false;
 
@@ -111,8 +130,26 @@ Future<Map<String, dynamic>> verifyPresentation(
     );
   }
 
+  final alg = header['alg'];
+  if (alg is! String || alg.isEmpty || alg.toLowerCase() == 'none') {
+    return _invalid('Missing or unsupported JWT alg');
+  }
+  if (allowedAlgorithms != null && !allowedAlgorithms.contains(alg)) {
+    return _invalid('JWT alg "$alg" is not allowed');
+  }
+
   if (!await verifyFunction(issuerSignedJWT)) {
     return _invalid('JWT signature verification failed');
+  }
+
+  final claimsError = _checkRegisteredClaims(
+    payload,
+    expectedAudience: expectedAudience,
+    now: now ?? DateTime.now().toUtc(),
+    clockSkew: clockSkew,
+  );
+  if (claimsError != null) {
+    return _invalid(claimsError);
   }
 
   final sdArray =
@@ -261,6 +298,52 @@ Future<Map<String, dynamic>> verifyPresentation(
     'zkproofs': decodedZkproofs.isNotEmpty ? decodedZkproofs : null,
     'zkproofsValidatedAgainstVkey': zkproofsValidatedAgainstVkey,
   };
+}
+
+/// Checks `exp`, `nbf` and, when [expectedAudience] is given, `aud`.
+/// Returns an error message, or `null` when the claims are acceptable.
+String? _checkRegisteredClaims(
+  Map<String, dynamic> payload, {
+  required String? expectedAudience,
+  required DateTime now,
+  required Duration clockSkew,
+}) {
+  final nowSeconds = now.millisecondsSinceEpoch / 1000;
+  final skewSeconds = clockSkew.inMilliseconds / 1000;
+
+  if (payload.containsKey('exp')) {
+    final exp = payload['exp'];
+    if (exp is! num) {
+      return 'JWT exp is not a NumericDate';
+    }
+    if (nowSeconds >= exp + skewSeconds) {
+      return 'JWT has expired';
+    }
+  }
+
+  if (payload.containsKey('nbf')) {
+    final nbf = payload['nbf'];
+    if (nbf is! num) {
+      return 'JWT nbf is not a NumericDate';
+    }
+    if (nowSeconds < nbf - skewSeconds) {
+      return 'JWT is not yet valid';
+    }
+  }
+
+  if (expectedAudience != null) {
+    final aud = payload['aud'];
+    final matches = switch (aud) {
+      final String value => value == expectedAudience,
+      final List<dynamic> values => values.contains(expectedAudience),
+      _ => false,
+    };
+    if (!matches) {
+      return 'JWT audience does not match';
+    }
+  }
+
+  return null;
 }
 
 void _setNested(Map<String, dynamic> root, String dottedName, Object? value) {

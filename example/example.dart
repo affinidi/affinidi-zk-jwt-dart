@@ -43,9 +43,16 @@ Future<Uint8List> _mockSign(String data) async {
   return Uint8List.fromList(sha256.convert(utf8.encode(data)).bytes);
 }
 
-// DEMO ONLY - INSECURE: accepts any three-part token. A real verifier checks
-// the issuer signature against the issuer's public key with a pinned `alg`.
-Future<bool> _mockVerify(String jwt) async => jwt.split('.').length == 3;
+// Demo-only verification matching `_mockSign`: it recomputes the digest over
+// `header.payload`, so a token whose header or payload was changed is
+// rejected. A real verifier checks the issuer's signature with the issuer's
+// public key and a pinned `alg` (pass `allowedAlgorithms` too).
+Future<bool> _mockVerify(String jwt) async {
+  final parts = jwt.split('.');
+  if (parts.length != 3) return false;
+  final expected = base64urlEncode(await _mockSign('${parts[0]}.${parts[1]}'));
+  return parts[2] == expected;
+}
 
 Future<void> main() async {
   final payload = <String, dynamic>{

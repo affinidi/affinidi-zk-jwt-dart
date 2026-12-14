@@ -535,7 +535,8 @@ digest <== digestCreator.digest;
 - Keys SHOULD be cached to reduce network requests
 
 **Presentation Binding:**
-- The verifier does not check `exp`, `nbf`, `aud`, a nonce, or holder binding. Applications that need freshness or audience restriction MUST enforce them (see Replay Attacks in Section 8.2)
+- The verifier rejects an issuer JWT whose header `alg` is missing or `none`, or not in `allowedAlgorithms` when given; whose `exp` has passed or whose `nbf` is in the future (with an optional `clockSkew`); and, when `expectedAudience` is given, whose `aud` does not contain it
+- The verifier does not check a nonce or holder binding, so a presentation can be replayed to the same audience until it expires. Applications that need replay protection MUST add it (see Replay Attacks in Section 8.2)
 
 ### 8.4 Known Limitations
 
