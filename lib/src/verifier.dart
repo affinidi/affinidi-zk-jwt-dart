@@ -28,6 +28,10 @@ Map<String, dynamic> _invalid(String error) => <String, dynamic>{
   'error': error,
 };
 
+/// JWT `alg` values [verifyPresentation] accepts unless the caller passes its
+/// own `allowedAlgorithms`.
+const defaultAllowedAlgorithms = <String>{'ES256', 'EdDSA'};
+
 /// Verifies a ZK-JWT [presentation].
 ///
 /// [verifyFunction] checks the issuer JWT signature.
@@ -47,13 +51,14 @@ Map<String, dynamic> _invalid(String error) => <String, dynamic>{
 /// verifier controls (never a holder-supplied path or URL).
 ///
 /// The issuer JWT is also checked before it is trusted:
-/// - its header `alg` must be present and not `none`, and, when
-///   [allowedAlgorithms] is given, one of those values. [verifyFunction]
+/// - its header `alg` must be one of [allowedAlgorithms] (by default
+///   [defaultAllowedAlgorithms]); `none` is always rejected. [verifyFunction]
 ///   should still verify the signature with an algorithm it pins itself.
 /// - `exp` and `nbf`, when present, must be NumericDate values, and the token
 ///   is rejected once `exp` has passed or while `nbf` is still in the future.
-///   [now] defaults to the current UTC time, and [clockSkew] widens both
-///   bounds.
+///   With [requireExpiration], a token without `exp` is rejected too.
+///   [now] defaults to the current UTC time, and [clockSkew], which must not
+///   be negative, widens both bounds.
 /// - when [expectedAudience] is given, `aud` (a string or a list of strings)
 ///   must contain it.
 ///
@@ -65,18 +70,23 @@ Map<String, dynamic> _invalid(String error) => <String, dynamic>{
 /// `payload`, `header`, `zkproofs`, and `zkproofsValidatedAgainstVkey`
 /// (`true` only when at least one zk-proof was present and every one
 /// verified). On failure it includes an `error` message.
+///
+/// Throws an [ArgumentError] when [clockSkew] is negative.
 Future<Map<String, dynamic>> verifyPresentation(
   String presentation,
   VerifyFunction verifyFunction, {
   PullVkeyFunction? pullVkeyFunction,
   VerifyZkproofFunction? verifyZkproof,
   Map<String, Set<String>>? trustedVkeys,
-  Set<String>? allowedAlgorithms,
+  Set<String> allowedAlgorithms = defaultAllowedAlgorithms,
   String? expectedAudience,
+  bool requireExpiration = false,
   DateTime? now,
   Duration clockSkew = Duration.zero,
 }) async {
-  var zkproofsValidatedAgainstVkey = false;
+  if (clockSkew.isNegative) {
+    throw ArgumentError.value(clockSkew, 'clockSkew', 'must not be negative');
+  }
 
   if (presentation.trim().isEmpty) {
     return _invalid('Invalid ZK-JWT format: empty presentation');
@@ -134,7 +144,7 @@ Future<Map<String, dynamic>> verifyPresentation(
   if (alg is! String || alg.isEmpty || alg.toLowerCase() == 'none') {
     return _invalid('Missing or unsupported JWT alg');
   }
-  if (allowedAlgorithms != null && !allowedAlgorithms.contains(alg)) {
+  if (!allowedAlgorithms.contains(alg)) {
     return _invalid('JWT alg "$alg" is not allowed');
   }
 
@@ -145,6 +155,7 @@ Future<Map<String, dynamic>> verifyPresentation(
   final claimsError = _checkRegisteredClaims(
     payload,
     expectedAudience: expectedAudience,
+    requireExpiration: requireExpiration,
     now: now ?? DateTime.now().toUtc(),
     clockSkew: clockSkew,
   );
@@ -167,8 +178,11 @@ Future<Map<String, dynamic>> verifyPresentation(
     }
   }
 
-  final hasZkproofs = zkproofs.any((p) => p.trim().isNotEmpty);
-  if (hasZkproofs) {
+  final encodedZkproofs = zkproofs
+      .where((zkproof) => zkproof.trim().isNotEmpty)
+      .toList();
+  var verifiedZkproofs = <Map<String, dynamic>>[];
+  if (encodedZkproofs.isNotEmpty) {
     if (pullVkeyFunction == null || verifyZkproof == null) {
       return _invalid(
         'Presentation carries zkproofs but pullVkeyFunction and '
@@ -181,68 +195,17 @@ Future<Map<String, dynamic>> verifyPresentation(
         'supplied to pin their verification keys',
       );
     }
-  }
-
-  final decodedZkproofs = <Map<String, dynamic>>[];
-  for (final encodedZkproof in zkproofs) {
-    if (encodedZkproof.trim().isEmpty) {
-      continue;
+    final outcome = await _verifyZkproofs(
+      encodedZkproofs,
+      sdArray: sdArray,
+      pullVkeyFunction: pullVkeyFunction,
+      verifyZkproof: verifyZkproof,
+      trustedVkeys: trustedVkeys,
+    );
+    if (outcome.error case final error?) {
+      return _invalid(error);
     }
-    try {
-      final zkproof =
-          jsonDecode(utf8.decode(base64urlDecode(encodedZkproof)))
-              as Map<String, dynamic>;
-
-      if (!zkproof.containsKey('proof') ||
-          !zkproof.containsKey('publicSignals') ||
-          !zkproof.containsKey('verificationKeyRefernce') ||
-          !zkproof.containsKey('claimName')) {
-        return _invalid(
-          'Invalid zkproof structure. Expected: { proof: {}, '
-          'publicSignals: [], verificationKeyRefernce, claimName }',
-        );
-      }
-
-      final publicSignals = zkproof['publicSignals'] as List<dynamic>;
-      if (publicSignals.length < 2) {
-        return _invalid(
-          'Zkproof publicSignals array must have at least 2 elements: '
-          '[digest, claimNameDigest, ...]',
-        );
-      }
-
-      final digest = publicSignals[0].toString();
-      final digestClaim = publicSignals[1].toString();
-
-      if (!sdArray.contains(digest)) {
-        return _invalid('Zkproof digest not found in _sd array: $digest');
-      }
-
-      final claimName = zkproof['claimName'] as String;
-      final claimNameHashReduced = fieldReduce(hashClaimName(claimName));
-      final digestClaimBigInt = BigInt.parse(digestClaim);
-
-      if (claimNameHashReduced != digestClaimBigInt) {
-        return _invalid(
-          'Claim name hash mismatch. Expected: $digestClaimBigInt, '
-          'got: $claimNameHashReduced',
-        );
-      }
-
-      // Non-null whenever a zkproof is present (checked above).
-      final reference = zkproof['verificationKeyRefernce'] as String;
-      final allowed = trustedVkeys![claimName];
-      if (allowed == null || !allowed.contains(reference)) {
-        return _invalid(
-          'Untrusted verification key reference "$reference" for claim '
-          '"$claimName"',
-        );
-      }
-
-      decodedZkproofs.add(zkproof);
-    } on Object catch (e) {
-      return _invalid('Failed to decode zkproof: $e');
-    }
+    verifiedZkproofs = outcome.zkproofs;
   }
 
   final claims = <String, dynamic>{};
@@ -261,43 +224,109 @@ Future<Map<String, dynamic>> verifyPresentation(
     }
   }
 
-  if (decodedZkproofs.isNotEmpty) {
-    // Both callbacks are non-null whenever a zkproof is present (checked
-    // above); re-checked here so a future refactor cannot reopen a skip path.
-    if (pullVkeyFunction == null || verifyZkproof == null) {
-      return _invalid('Zkproofs present but cannot be verified');
-    }
-    for (final decodedZkproof in decodedZkproofs) {
-      final reference = decodedZkproof['verificationKeyRefernce'] as String;
-      final Map<String, dynamic> vkey;
-      try {
-        vkey = await pullVkeyFunction(reference);
-      } on Object catch (e) {
-        return _invalid(
-          'Failed to pull verification key $reference for zkproof: error: $e',
-        );
-      }
-
-      final proof = decodedZkproof['proof'] as Map<String, dynamic>;
-      final publicSignals = (decodedZkproof['publicSignals'] as List<dynamic>)
-          .map((e) => e.toString())
-          .toList();
-      if (await verifyZkproof(vkey, publicSignals, proof)) {
-        zkproofsValidatedAgainstVkey = true;
-      } else {
-        return _invalid('Failed to validate zkproof $reference');
-      }
-    }
-  }
-
   return <String, dynamic>{
     'valid': true,
     'claims': claims,
     'payload': payload,
     'header': header,
-    'zkproofs': decodedZkproofs.isNotEmpty ? decodedZkproofs : null,
-    'zkproofsValidatedAgainstVkey': zkproofsValidatedAgainstVkey,
+    'zkproofs': verifiedZkproofs.isNotEmpty ? verifiedZkproofs : null,
+    'zkproofsValidatedAgainstVkey': verifiedZkproofs.isNotEmpty,
   };
+}
+
+/// Decodes every zk-proof and checks its structure, digest, claim name and
+/// trusted vkey before any key is pulled, then verifies each proof. Returns
+/// the decoded proofs, or an error message for the first one that fails.
+Future<({List<Map<String, dynamic>> zkproofs, String? error})> _verifyZkproofs(
+  List<String> encodedZkproofs, {
+  required List<String> sdArray,
+  required PullVkeyFunction pullVkeyFunction,
+  required VerifyZkproofFunction verifyZkproof,
+  required Map<String, Set<String>> trustedVkeys,
+}) async {
+  ({List<Map<String, dynamic>> zkproofs, String? error}) failure(
+    String error,
+  ) => (zkproofs: const <Map<String, dynamic>>[], error: error);
+
+  final decodedZkproofs = <Map<String, dynamic>>[];
+  for (final encodedZkproof in encodedZkproofs) {
+    try {
+      final zkproof =
+          jsonDecode(utf8.decode(base64urlDecode(encodedZkproof)))
+              as Map<String, dynamic>;
+
+      if (!zkproof.containsKey('proof') ||
+          !zkproof.containsKey('publicSignals') ||
+          !zkproof.containsKey('verificationKeyRefernce') ||
+          !zkproof.containsKey('claimName')) {
+        return failure(
+          'Invalid zkproof structure. Expected: { proof: {}, '
+          'publicSignals: [], verificationKeyRefernce, claimName }',
+        );
+      }
+
+      final publicSignals = zkproof['publicSignals'] as List<dynamic>;
+      if (publicSignals.length < 2) {
+        return failure(
+          'Zkproof publicSignals array must have at least 2 elements: '
+          '[digest, claimNameDigest, ...]',
+        );
+      }
+
+      final digest = publicSignals[0].toString();
+      final digestClaim = publicSignals[1].toString();
+
+      if (!sdArray.contains(digest)) {
+        return failure('Zkproof digest not found in _sd array: $digest');
+      }
+
+      final claimName = zkproof['claimName'] as String;
+      final claimNameHashReduced = fieldReduce(hashClaimName(claimName));
+      final digestClaimBigInt = BigInt.parse(digestClaim);
+
+      if (claimNameHashReduced != digestClaimBigInt) {
+        return failure(
+          'Claim name hash mismatch. Expected: $digestClaimBigInt, '
+          'got: $claimNameHashReduced',
+        );
+      }
+
+      final reference = zkproof['verificationKeyRefernce'] as String;
+      final allowed = trustedVkeys[claimName];
+      if (allowed == null || !allowed.contains(reference)) {
+        return failure(
+          'Untrusted verification key reference "$reference" for claim '
+          '"$claimName"',
+        );
+      }
+
+      decodedZkproofs.add(zkproof);
+    } on Object catch (e) {
+      return failure('Failed to decode zkproof: $e');
+    }
+  }
+
+  for (final decodedZkproof in decodedZkproofs) {
+    final reference = decodedZkproof['verificationKeyRefernce'] as String;
+    final Map<String, dynamic> vkey;
+    try {
+      vkey = await pullVkeyFunction(reference);
+    } on Object catch (e) {
+      return failure(
+        'Failed to pull verification key $reference for zkproof: error: $e',
+      );
+    }
+
+    final proof = decodedZkproof['proof'] as Map<String, dynamic>;
+    final publicSignals = (decodedZkproof['publicSignals'] as List<dynamic>)
+        .map((e) => e.toString())
+        .toList();
+    if (!await verifyZkproof(vkey, publicSignals, proof)) {
+      return failure('Failed to validate zkproof $reference');
+    }
+  }
+
+  return (zkproofs: decodedZkproofs, error: null);
 }
 
 /// Checks `exp`, `nbf` and, when [expectedAudience] is given, `aud`.
@@ -305,11 +334,16 @@ Future<Map<String, dynamic>> verifyPresentation(
 String? _checkRegisteredClaims(
   Map<String, dynamic> payload, {
   required String? expectedAudience,
+  required bool requireExpiration,
   required DateTime now,
   required Duration clockSkew,
 }) {
   final nowSeconds = now.millisecondsSinceEpoch / 1000;
   final skewSeconds = clockSkew.inMilliseconds / 1000;
+
+  if (requireExpiration && !payload.containsKey('exp')) {
+    return 'JWT has no exp';
+  }
 
   if (payload.containsKey('exp')) {
     final exp = payload['exp'];

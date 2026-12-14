@@ -27,4 +27,5 @@ export 'src/verifier.dart'
         PullVkeyFunction,
         VerifyFunction,
         VerifyZkproofFunction,
+        defaultAllowedAlgorithms,
         verifyPresentation;

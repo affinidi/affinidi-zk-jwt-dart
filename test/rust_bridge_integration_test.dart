@@ -9,7 +9,12 @@ Future<Uint8List> _mockSign(String data) async {
   return Uint8List.fromList(sha256.convert(utf8.encode(data)).bytes);
 }
 
-Future<bool> _mockVerify(String jwt) async => jwt.split('.').length == 3;
+Future<bool> _mockVerify(String jwt) async {
+  final parts = jwt.split('.');
+  if (parts.length != 3) return false;
+  final expected = base64urlEncode(await _mockSign('${parts[0]}.${parts[1]}'));
+  return parts[2] == expected;
+}
 
 void main() {
   group('Rust bridge integration', tags: 'integration', () {
@@ -188,137 +193,31 @@ void main() {
       expect(result['zkproofsValidatedAgainstVkey'], isTrue);
     });
 
-    group('zkproof verification fails closed', () {
-      late String presentation;
-      var pullCalls = 0;
-      var verifyCalls = 0;
+    test('issuer writes the chosen alg and the verifier pins it', () async {
+      final issued = await createZKJWT(
+        <String, dynamic>{'name': 'John Doe'},
+        _mockSign,
+        algorithm: 'EdDSA',
+      );
+      final presentation = await createPresentation(
+        issued['zkJwt'] as String,
+        <String>['name'],
+      );
 
-      Future<Map<String, dynamic>> pull(String reference) async {
-        pullCalls++;
-        return <String, dynamic>{'ref': reference};
-      }
+      final pinned = await verifyPresentation(
+        presentation,
+        _mockVerify,
+        allowedAlgorithms: <String>{'EdDSA'},
+      );
+      expect(pinned['valid'], isTrue);
+      expect((pinned['header'] as Map<String, dynamic>)['alg'], 'EdDSA');
 
-      Future<bool> acceptAll(
-        Map<String, dynamic> vkey,
-        List<String> publicSignals,
-        Map<String, dynamic> proof,
-      ) async {
-        verifyCalls++;
-        return true;
-      }
-
-      final trusted = <String, Set<String>>{
-        'balance': <String>{'vkey-1'},
-      };
-
-      setUp(() async {
-        pullCalls = 0;
-        verifyCalls = 0;
-        final issued = await createZKJWT(<String, dynamic>{
-          'balance': 5000,
-        }, _mockSign);
-        final disclosure = (issued['disclosures'] as List<String>).first;
-        // A forged proof: junk `proof`, but a digest that is in `_sd` and a
-        // matching claim-name hash, so it passes every structural check.
-        presentation = await createPresentation(
-          issued['zkJwt'] as String,
-          <String>[],
-          <Map<String, dynamic>>[
-            <String, dynamic>{
-              'proof': <String, dynamic>{'pi_a': <String>[]},
-              'publicSignals': <String>[
-                await createDigest(disclosure),
-                fieldReduce(hashClaimName('balance')).toString(),
-              ],
-              'verificationKeyRefernce': 'vkey-1',
-              'claimName': 'balance',
-            },
-          ],
-        );
-      });
-
-      test('rejects zkproofs when no callbacks are supplied', () async {
-        final result = await verifyPresentation(
-          presentation,
-          _mockVerify,
-          trustedVkeys: trusted,
-        );
-        expect(result['valid'], isFalse);
-        expect(result['error'], contains('not both supplied'));
-      });
-
-      test('rejects zkproofs when only pullVkeyFunction is supplied', () async {
-        final result = await verifyPresentation(
-          presentation,
-          _mockVerify,
-          pullVkeyFunction: pull,
-          trustedVkeys: trusted,
-        );
-        expect(result['valid'], isFalse);
-        expect(pullCalls, 0);
-      });
-
-      test('rejects zkproofs when only verifyZkproof is supplied', () async {
-        final result = await verifyPresentation(
-          presentation,
-          _mockVerify,
-          verifyZkproof: acceptAll,
-          trustedVkeys: trusted,
-        );
-        expect(result['valid'], isFalse);
-        expect(verifyCalls, 0);
-      });
-
-      test('rejects zkproofs when trustedVkeys is not supplied', () async {
-        final result = await verifyPresentation(
-          presentation,
-          _mockVerify,
-          pullVkeyFunction: pull,
-          verifyZkproof: acceptAll,
-        );
-        expect(result['valid'], isFalse);
-        expect(result['error'], contains('trustedVkeys'));
-        expect(pullCalls, 0);
-      });
-
-      test('rejects a proof the verifier does not accept', () async {
-        final result = await verifyPresentation(
-          presentation,
-          _mockVerify,
-          pullVkeyFunction: pull,
-          verifyZkproof: (vkey, publicSignals, proof) async => false,
-          trustedVkeys: trusted,
-        );
-        expect(result['valid'], isFalse);
-        expect(result['error'], contains('Failed to validate zkproof'));
-      });
-
-      test('rejects a claim absent from trustedVkeys', () async {
-        final result = await verifyPresentation(
-          presentation,
-          _mockVerify,
-          pullVkeyFunction: pull,
-          verifyZkproof: acceptAll,
-          trustedVkeys: <String, Set<String>>{
-            'age': <String>{'vkey-1'},
-          },
-        );
-        expect(result['valid'], isFalse);
-        expect(result['error'], contains('Untrusted verification key'));
-      });
-
-      test('presentations without zkproofs need no zk options', () async {
-        final issued = await createZKJWT(<String, dynamic>{
-          'name': 'John Doe',
-        }, _mockSign);
-        final plain = await createPresentation(
-          issued['zkJwt'] as String,
-          <String>['name'],
-        );
-        final result = await verifyPresentation(plain, _mockVerify);
-        expect(result['valid'], isTrue);
-        expect(result['zkproofsValidatedAgainstVkey'], isFalse);
-      });
+      final mismatched = await verifyPresentation(
+        presentation,
+        _mockVerify,
+        allowedAlgorithms: <String>{'ES256'},
+      );
+      expect(mismatched['valid'], isFalse);
     });
 
     test('arrays of objects are individually disclosed with digests', () async {
