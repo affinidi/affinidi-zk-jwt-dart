@@ -86,6 +86,7 @@ Future<void> main() async {
   // 4. Zero-knowledge proof: build inputs for the `ClaimThreshold` circuit
   // (example/circuits/ClaimThreshold.circom) to prove a claim satisfies a
   // threshold -- e.g. "balance >= 1000" - without revealing the balance.
+  // Its public signals are [digest, claimNameDigest, minThreshold].
   //
   // The circuit recomputes the same digest as `createDigestFromArray`:
   //   digest = Poseidon([claimNameDigest, salt, value])
@@ -102,17 +103,17 @@ Future<void> main() async {
   ]);
 
   final claimThresholdCircuitInputs = <String, Object?>{
-    // Public circuit inputs.
-    'claimNameDigest': claimNameDigest.toString(),
+    // Public circuit input.
     'minThreshold': minThreshold.toString(),
-    // Private circuit inputs.
+    // Private circuit inputs; claimNameDigest is exposed as an output.
+    'claimNameDigest': claimNameDigest.toString(),
     'salt': saltToFieldElement(salt).toString(),
     'value': valueToFieldElement(claimValue).toString(),
   };
 
   print(
     'ClaimThreshold circuit inputs '
-    '(expected outputs: digest=$digest, satisfies=1):',
+    '(expected outputs: digest=$digest, claimNameDigestOut=$claimNameDigest):',
   );
   print(
     const JsonEncoder.withIndent('  ').convert(claimThresholdCircuitInputs),

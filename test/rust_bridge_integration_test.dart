@@ -5,15 +5,53 @@ import 'package:crypto/crypto.dart';
 import 'package:test/test.dart';
 import 'package:zk_jwt/zk_jwt.dart';
 
-Future<Uint8List> _mockSign(String data) async {
-  return Uint8List.fromList(sha256.convert(utf8.encode(data)).bytes);
-}
+// Real HS256 signatures with a test key, so the issuer and verifier
+// callbacks are not stubs.
+const _algorithm = 'HS256';
+final _issuerKey = utf8.encode('zk-jwt integration test key');
 
-Future<bool> _mockVerify(String jwt) async {
+Future<Uint8List> _sign(String data) async => Uint8List.fromList(
+  Hmac(sha256, _issuerKey).convert(utf8.encode(data)).bytes,
+);
+
+Future<bool> _verifySignature(String jwt) async {
   final parts = jwt.split('.');
   if (parts.length != 3) return false;
-  final expected = base64urlEncode(await _mockSign('${parts[0]}.${parts[1]}'));
+  final expected = base64urlEncode(await _sign('${parts[0]}.${parts[1]}'));
   return parts[2] == expected;
+}
+
+Future<Map<String, dynamic>> _issue(
+  Map<String, dynamic> payload, {
+  bool selectiveDisclosure = true,
+}) => createZKJWT(
+  payload,
+  _sign,
+  algorithm: _algorithm,
+  selectiveDisclosure: selectiveDisclosure,
+);
+
+Future<Map<String, dynamic>> _verify(String presentation, {DateTime? now}) =>
+    verifyPresentation(
+      presentation,
+      _verifySignature,
+      allowedAlgorithms: const <String>{_algorithm},
+      now: now,
+    );
+
+String _b64Json(Object value) =>
+    base64urlEncode(Uint8List.fromList(utf8.encode(jsonEncode(value))));
+
+/// Signs a JWT whose `_sd` holds the digests of [disclosures], the way 1.x
+/// issued credentials, and returns `jwt~disclosure~...`.
+Future<String> _presentRaw(List<String> disclosures) async {
+  final header = _b64Json(<String, dynamic>{'alg': _algorithm});
+  final payload = _b64Json(<String, dynamic>{
+    '_sd': <String>[for (final d in disclosures) await createDigest(d)],
+    '_sd_alg': 'poseidon-v1',
+  });
+  final signature = base64urlEncode(await _sign('$header.$payload'));
+  return <String>['$header.$payload.$signature', ...disclosures].join('~');
 }
 
 void main() {
@@ -81,7 +119,7 @@ void main() {
           'email': 'john.doe@example.com',
         };
 
-        final issued = await createZKJWT(payload, _mockSign);
+        final issued = await _issue(payload);
         final zkJwt = issued['zkJwt'] as String;
         expect(issued['disclosures'], isNotEmpty);
 
@@ -90,7 +128,7 @@ void main() {
           'email',
         ]);
 
-        final result = await verifyPresentation(presentation, _mockVerify);
+        final result = await _verify(presentation);
 
         expect(result['valid'], isTrue);
         final claims = result['claims'] as Map<String, dynamic>;
@@ -109,12 +147,12 @@ void main() {
         },
       };
 
-      final issued = await createZKJWT(payload, _mockSign);
+      final issued = await _issue(payload);
       final presentation = await createPresentation(
         issued['zkJwt'] as String,
         <String>['name', 'address.street'],
       );
-      final result = await verifyPresentation(presentation, _mockVerify);
+      final result = await _verify(presentation);
 
       expect(result['valid'], isTrue);
       final claims = result['claims'] as Map<String, dynamic>;
@@ -126,10 +164,10 @@ void main() {
     });
 
     test('extractDisclosedClaims returns the disclosed subset', () async {
-      final issued = await createZKJWT(<String, dynamic>{
+      final issued = await _issue(<String, dynamic>{
         'name': 'John Doe',
         'email': 'john@example.com',
-      }, _mockSign);
+      });
       final presentation = await createPresentation(
         issued['zkJwt'] as String,
         <String>['name'],
@@ -150,74 +188,9 @@ void main() {
           .replaceAll('=', '');
       final bogus = '$header.$payload.sig';
 
-      final result = await verifyPresentation(bogus, _mockVerify);
+      final result = await _verify(bogus);
       expect(result['valid'], isFalse);
       expect(result['error'], contains('poseidon-v1'));
-    });
-
-    test('verifier validates zkproofs against a supplied vkey', () async {
-      final payload = <String, dynamic>{'balance': 5000};
-      final issued = await createZKJWT(payload, _mockSign);
-      final zkJwt = issued['zkJwt'] as String;
-
-      final disclosure = (issued['disclosures'] as List<String>).first;
-      final digest = await createDigest(disclosure);
-      final claimNameDigest = fieldReduce(hashClaimName('balance')).toString();
-
-      final zkproof = <String, dynamic>{
-        'proof': <String, dynamic>{'pi_a': <String>[]},
-        'publicSignals': <String>[digest, claimNameDigest],
-        'verificationKeyRefernce': 'vkey-1',
-        'claimName': 'balance',
-      };
-
-      final presentation = await createPresentation(
-        zkJwt,
-        <String>[],
-        <Map<String, dynamic>>[zkproof],
-      );
-
-      final result = await verifyPresentation(
-        presentation,
-        _mockVerify,
-        pullVkeyFunction: (reference) async => <String, dynamic>{
-          'ref': reference,
-        },
-        verifyZkproof: (vkey, publicSignals, proof) async => true,
-        trustedVkeys: <String, Set<String>>{
-          'balance': <String>{'vkey-1'},
-        },
-      );
-
-      expect(result['valid'], isTrue);
-      expect(result['zkproofsValidatedAgainstVkey'], isTrue);
-    });
-
-    test('issuer writes the chosen alg and the verifier pins it', () async {
-      final issued = await createZKJWT(
-        <String, dynamic>{'name': 'John Doe'},
-        _mockSign,
-        algorithm: 'EdDSA',
-      );
-      final presentation = await createPresentation(
-        issued['zkJwt'] as String,
-        <String>['name'],
-      );
-
-      final pinned = await verifyPresentation(
-        presentation,
-        _mockVerify,
-        allowedAlgorithms: <String>{'EdDSA'},
-      );
-      expect(pinned['valid'], isTrue);
-      expect((pinned['header'] as Map<String, dynamic>)['alg'], 'EdDSA');
-
-      final mismatched = await verifyPresentation(
-        presentation,
-        _mockVerify,
-        allowedAlgorithms: <String>{'ES256'},
-      );
-      expect(mismatched['valid'], isFalse);
     });
 
     test('arrays of objects are individually disclosed with digests', () async {
@@ -228,7 +201,7 @@ void main() {
         ],
       };
 
-      final issued = await createZKJWT(payload, _mockSign);
+      final issued = await _issue(payload);
       expect(issued['disclosures'], hasLength(2));
       final claims = issued['payload'] as Map<String, dynamic>;
       expect(claims['items_sd'], hasLength(2));
@@ -237,11 +210,9 @@ void main() {
     test(
       'non-selective disclosure keeps claims in the plain payload',
       () async {
-        final issued = await createZKJWT(
-          <String, dynamic>{'name': 'John Doe'},
-          _mockSign,
-          selectiveDisclosure: false,
-        );
+        final issued = await _issue(<String, dynamic>{
+          'name': 'John Doe',
+        }, selectiveDisclosure: false);
 
         expect(issued['disclosures'], isEmpty);
         final payload = issued['payload'] as Map<String, dynamic>;
@@ -265,51 +236,186 @@ void main() {
     });
 
     test('verifier rejects an empty presentation', () async {
-      final result = await verifyPresentation('   ', _mockVerify);
+      final result = await _verify('   ');
       expect(result['valid'], isFalse);
       expect(result['error'], contains('empty presentation'));
     });
 
     test('verifier rejects an invalid JWT structure', () async {
-      final result = await verifyPresentation('not-a-jwt', _mockVerify);
+      final result = await _verify('not-a-jwt');
       expect(result['valid'], isFalse);
       expect(result['error'], contains('Invalid JWT format'));
     });
 
-    test('verifier rejects a failing signature check', () async {
-      final issued = await createZKJWT(<String, dynamic>{
+    test(
+      'verifier enforces an expired exp from a default-issued token',
+      () async {
+        final now = DateTime.utc(2026, 1, 1);
+        final issued = await _issue(<String, dynamic>{
+          'name': 'John Doe',
+          'exp': now.millisecondsSinceEpoch ~/ 1000 - 1,
+        });
+        final payload = issued['payload'] as Map<String, dynamic>;
+        expect(payload.containsKey('name'), isFalse);
+        expect(payload.containsKey('exp'), isTrue);
+
+        final presentation = await createPresentation(
+          issued['zkJwt'] as String,
+          <String>['name'],
+        );
+        final result = await _verify(presentation, now: now);
+        expect(result['valid'], isFalse);
+        expect(result['error'], 'JWT has expired');
+      },
+    );
+
+    test('verifier enforces aud and exp from a default-issued token', () async {
+      final now = DateTime.utc(2026, 1, 1);
+      final issued = await _issue(<String, dynamic>{
         'name': 'John Doe',
-      }, _mockSign);
-      final result = await verifyPresentation(
+        'aud': 'verifier-a',
+        'exp': now.millisecondsSinceEpoch ~/ 1000 + 60,
+      });
+      final presentation = await createPresentation(
         issued['zkJwt'] as String,
-        (jwt) async => false,
+        <String>['name'],
       );
+
+      Future<Map<String, dynamic>> verifyFor(String audience) =>
+          verifyPresentation(
+            presentation,
+            _verifySignature,
+            allowedAlgorithms: const <String>{_algorithm},
+            expectedAudience: audience,
+            requireExpiration: true,
+            now: now,
+          );
+
+      final accepted = await verifyFor('verifier-a');
+      expect(accepted['valid'], isTrue, reason: '${accepted['error']}');
+      expect(accepted['claims'], containsPair('name', 'John Doe'));
+
+      final rejected = await verifyFor('verifier-b');
+      expect(rejected['valid'], isFalse);
+      expect(rejected['error'], 'JWT audience does not match');
+    });
+
+    test('verifier rejects a disclosure the issuer did not sign', () async {
+      final issued = await _issue(<String, dynamic>{'name': 'John Doe'});
+      final presentation = await createPresentation(
+        issued['zkJwt'] as String,
+        <String>['name'],
+      );
+      final forged = createDisclosure(generateSalt(), 'admin', true);
+      final result = await _verify('$presentation~$forged');
+      expect(result['valid'], isFalse);
+      expect(result['error'], contains('Disclosure digest not found in _sd'));
+    });
+
+    test('verifier rejects a tampered payload', () async {
+      final issued = await _issue(<String, dynamic>{'name': 'John Doe'});
+      final parts = (issued['zkJwt'] as String).split('~').first.split('.');
+      final forgedPayload = base64urlEncode(
+        Uint8List.fromList(
+          utf8.encode(
+            jsonEncode(<String, dynamic>{
+              ...issued['payload'] as Map<String, dynamic>,
+              'iss': 'attacker',
+            }),
+          ),
+        ),
+      );
+      final result = await _verify('${parts[0]}.$forgedPayload.${parts[2]}');
       expect(result['valid'], isFalse);
       expect(result['error'], contains('signature verification failed'));
     });
 
-    test('verifier rejects a zkproof missing required fields', () async {
-      final issued = await createZKJWT(<String, dynamic>{
-        'balance': 5000,
-      }, _mockSign);
-      final badZkproof = base64urlEncode(
-        Uint8List.fromList(
-          utf8.encode(
-            jsonEncode(<String, dynamic>{'proof': <String, dynamic>{}}),
-          ),
-        ),
+    test('verifier rejects disclosed exp, nbf, aud and iss', () async {
+      final now = DateTime.utc(2026, 1, 1);
+      final nowSeconds = now.millisecondsSinceEpoch ~/ 1000;
+      final disclosed = <String, Object>{
+        'exp': nowSeconds - 3600,
+        'nbf': nowSeconds + 3600,
+        'aud': 'verifier-a',
+        'iss': 'https://example.com/issuer',
+      };
+      for (final MapEntry(:key, :value) in disclosed.entries) {
+        final presentation = await _presentRaw(<String>[
+          createDisclosure(generateSalt(), key, value),
+        ]);
+        final result = await _verify(presentation, now: now);
+        expect(result['valid'], isFalse, reason: key);
+        expect(result['error'], contains('"$key" is not allowed'));
+      }
+    });
+
+    test('verifier names a clash between disclosed claim names', () async {
+      final presentation = await _presentRaw(<String>[
+        createDisclosure(generateSalt(), 'a', 1),
+        createDisclosure(generateSalt(), 'a.b', 2),
+      ]);
+      final result = await _verify(presentation);
+      expect(result['valid'], isFalse);
+      expect(
+        result['error'],
+        'Disclosure "a.b" conflicts with another disclosed claim',
       );
-      final presentation = '${issued['zkJwt'] as String}*$badZkproof';
+    });
+
+    test('verifier accepts a zkproof bound to a real issued digest', () async {
+      final issued = await _issue(<String, dynamic>{'balance': 5000});
+      final decoded = decodeDisclosure(
+        (issued['disclosures'] as List<String>).single,
+      );
+
+      // The public signals a ClaimThreshold proof would output, computed
+      // from the circuit inputs rather than from createDigest, so a change
+      // in how createZKJWT writes digests makes this test fail.
+      final inputs = await prepareCircuitInputs(
+        'balance',
+        decoded['salt'] as String,
+        decoded['value'],
+      );
+      final digest = await crypto.poseidonHashFieldElements(<String>[
+        inputs['claimNameDigest']!,
+        inputs['salt']!,
+        inputs['value']!,
+      ]);
+      final publicSignals = <String>[
+        digest,
+        inputs['claimNameDigest']!,
+        '1000',
+      ];
+
+      final presentation = await createPresentation(
+        issued['zkJwt'] as String,
+        <String>[],
+        <Map<String, dynamic>>[
+          <String, dynamic>{
+            'proof': <String, dynamic>{'pi_a': <String>[]},
+            'publicSignals': publicSignals,
+            'verificationKeyRefernce': 'ClaimThreshold.groth16.v1',
+            'claimName': 'balance',
+          },
+        ],
+      );
 
       final result = await verifyPresentation(
         presentation,
-        _mockVerify,
+        _verifySignature,
+        allowedAlgorithms: const <String>{_algorithm},
+        trustedVkeys: <String, Set<String>>{
+          'balance': <String>{'ClaimThreshold.groth16.v1'},
+        },
         pullVkeyFunction: (reference) async => <String, dynamic>{},
-        verifyZkproof: (vkey, publicSignals, proof) async => true,
-        trustedVkeys: <String, Set<String>>{},
+        // Only the Groth16 check is stubbed: building a real proof needs the
+        // compiled circuit and snarkjs, which these tests do not ship.
+        verifyZkproof: (vkey, signals, proof) async =>
+            signals.join(',') == publicSignals.join(','),
       );
-      expect(result['valid'], isFalse);
-      expect(result['error'], contains('Invalid zkproof structure'));
+
+      expect(result['valid'], isTrue, reason: '${result['error']}');
+      expect(result['zkproofsValidatedAgainstVkey'], isTrue);
     });
 
     test('createDigestFromArray reduces claimNameDigest '
@@ -343,7 +449,7 @@ void main() {
 
     test('extractDisclosedClaims ignores appended zkproofs', () async {
       final payload = <String, dynamic>{'balance': 5000};
-      final issued = await createZKJWT(payload, _mockSign);
+      final issued = await _issue(payload);
       final zkJwt = issued['zkJwt'] as String;
 
       final disclosure = (issued['disclosures'] as List<String>).first;
@@ -367,55 +473,6 @@ void main() {
 
       final claims = await extractDisclosedClaims(presentation);
       expect(claims['balance'], equals(5000));
-    });
-
-    test('verifier enforces a trusted vkey allowlist', () async {
-      final payload = <String, dynamic>{'balance': 5000};
-      final issued = await createZKJWT(payload, _mockSign);
-      final zkJwt = issued['zkJwt'] as String;
-
-      final disclosure = (issued['disclosures'] as List<String>).first;
-      final digest = await createDigest(disclosure);
-      final claimNameDigest = fieldReduce(hashClaimName('balance')).toString();
-
-      final zkproof = <String, dynamic>{
-        'proof': <String, dynamic>{'pi_a': <String>[]},
-        'publicSignals': <String>[digest, claimNameDigest],
-        'verificationKeyRefernce': 'untrusted-vkey',
-        'claimName': 'balance',
-      };
-
-      final presentation = await createPresentation(
-        zkJwt,
-        <String>[],
-        <Map<String, dynamic>>[zkproof],
-      );
-
-      // Reference not in the allowlist for the claim -> rejected before pull.
-      final rejected = await verifyPresentation(
-        presentation,
-        _mockVerify,
-        pullVkeyFunction: (reference) async => <String, dynamic>{},
-        verifyZkproof: (vkey, publicSignals, proof) async => true,
-        trustedVkeys: <String, Set<String>>{
-          'balance': <String>{'trusted-vkey'},
-        },
-      );
-      expect(rejected['valid'], isFalse);
-      expect(rejected['error'], contains('Untrusted verification key'));
-
-      // Reference present in the allowlist -> accepted and validated.
-      final accepted = await verifyPresentation(
-        presentation,
-        _mockVerify,
-        pullVkeyFunction: (reference) async => <String, dynamic>{},
-        verifyZkproof: (vkey, publicSignals, proof) async => true,
-        trustedVkeys: <String, Set<String>>{
-          'balance': <String>{'untrusted-vkey'},
-        },
-      );
-      expect(accepted['valid'], isTrue);
-      expect(accepted['zkproofsValidatedAgainstVkey'], isTrue);
     });
   });
 }

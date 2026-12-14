@@ -149,6 +149,7 @@ The issuer-signed JWT is a standard JWT (RFC 7519) with the following structure:
 - `_sd`: Array of digests (field element strings) for claims with selective disclosure
 - `_sd_alg`: Algorithm identifier, MUST be `"poseidon-v1"` for ZK-JWT
 - Other claims: Non-disclosed claims appear directly in the payload
+- `iss`, `aud`, `exp` and `nbf` MUST appear directly in the payload, never in `_sd`. The verifier checks `aud`, `exp` and `nbf` (Section 6.3, step 2) and rejects a presentation that discloses any of the four. It does not compare `iss`: verifiers read it to choose the issuer key and MUST check it themselves
 
 ### 4.3 Disclosure Format
 
@@ -300,16 +301,17 @@ Base64url encoding follows RFC 4648 Section 5:
 - JWS algorithm the signing function uses (default `ES256`; MUST NOT be `none`)
 
 **Process:**
-1. For each claim to be selectively disclosed:
+1. Keep the top-level `iss`, `aud`, `exp` and `nbf` claims in the payload as they are
+2. For each other claim to be selectively disclosed:
    - Generate random salt (16+ bytes)
    - Create disclosure: `[salt, claimName, claimValue]`
    - Compute digest: `Poseidon([SHA256(claimName) mod p, salt, value])`
    - Replace claim in payload with `"..."`
    - Add digest to `_sd` array
-2. Add `_sd_alg: "poseidon-v1"` to payload
-3. Create JWT header with `alg` set to the signing algorithm and `typ: "zk+jwt"`
-4. Sign JWT: `header.payload` → signature
-5. Combine: `issuerSignedJWT~disclosure1~disclosure2~...`
+3. Add `_sd_alg: "poseidon-v1"` to payload
+4. Create JWT header with `alg` set to the signing algorithm and `typ: "zk+jwt"`
+5. Sign JWT: `header.payload` → signature
+6. Combine: `issuerSignedJWT~disclosure1~disclosure2~...`
 
 **Output:**
 - ZK-JWT credential string
@@ -342,7 +344,7 @@ Base64url encoding follows RFC 4648 Section 5:
 **Input:**
 - Presentation string
 - JWT verification function
-- Allowed JWT algorithms (`allowedAlgorithms`, default `ES256` and `EdDSA`)
+- Allowed JWT algorithms (`allowedAlgorithms`, default `ES256`, `EdDSA` and `Ed25519`)
 - Required when the presentation carries zk-proofs: vkey pull function (`pullVkeyFunction`), zk-proof verification function (`verifyZkproof`) and the per-claim vkey allowlist (`trustedVkeys`)
 - Optional: expected audience (`expectedAudience`), whether `exp` is required (`requireExpiration`, default false), current time (`now`, default the current UTC time), and a non-negative clock skew (`clockSkew`, default zero)
 
@@ -360,6 +362,7 @@ Base64url encoding follows RFC 4648 Section 5:
    - Reject if `nbf` is present and not a number, or `now < nbf - clockSkew`
    - If `expectedAudience` is given, reject unless `aud` equals it (string) or contains it (array)
 3. Verify disclosures:
+   - Reject if a disclosure's name is `iss`, `aud`, `exp` or `nbf`, or a dotted name under one of them such as `aud.x` (credentials from 1.x may carry them in `_sd`)
    - For each disclosure, compute digest
    - Verify digest is in `_sd` array
 4. Verify zk-proofs (if present):
@@ -375,6 +378,7 @@ Base64url encoding follows RFC 4648 Section 5:
      - Reject if `verificationKeyRefernce` is not in `trustedVkeys[claimName]`
      - Retrieve verification key using `pullVkeyFunction`
      - Verify proof using verification key
+   - The caller MUST then check, for every claim it requires, that a verified proof for that claim is present and that its public signals after the first two satisfy the caller's policy (see Section 7.5)
 5. Extract disclosed claims
 
 **Output:**
@@ -451,17 +455,20 @@ The verifier MUST:
    ```
    isValid = groth16.verify(vkey, publicSignals, proof)
    ```
+8. Check what each proof states. Proof verification only shows that the circuit ran on a claim whose digest the issuer signed in `_sd`; that claim is usually not disclosed. The holder chooses which claims to prove and the circuit's public inputs (for example a threshold), and a circuit that outputs a result flag (such as `satisfies`) instead of constraining the predicate can prove a flag of `0`. The verifier MUST require a proof for every claim its policy needs, and MUST compare that proof's additional public signals (`publicSignals[2+]`) with the values it requested
 
 ### 7.6 Circuit Requirements
 
 Circuits used with ZK-JWT MUST:
 
-1. Accept `claimNameDigest` as a public input
-2. Accept `salt` and `value` as private inputs
-3. Compute digest: `Poseidon([claimNameDigest, salt, value])`
-4. Output digest as first public signal
-5. Output `claimNameDigest` as second public signal
-6. Output any additional public signals after these two
+1. Accept `claimNameDigest`, `salt` and `value` as inputs
+2. Compute digest: `Poseidon([claimNameDigest, salt, value])`
+3. Output digest as first public signal
+4. Output `claimNameDigest` as second public signal
+5. Output any additional public signals after these two
+6. SHOULD constrain the predicate to hold (e.g. `value >= minThreshold`) rather than output a result flag, so no proof exists when it fails
+
+Groth16 tooling such as snarkjs lists a circuit's public outputs before its public inputs. To get this order, declare `digest` and `claimNameDigest` as the first two outputs, as `example/circuits/ClaimThreshold.circom` does.
 
 **Example Circuit Structure:**
 ```circom
@@ -541,6 +548,7 @@ digest <== digestCreator.digest;
 - The verifier MUST pin, per claim name, the set of `verificationKeyRefernce` values it accepts (`trustedVkeys`). Otherwise a holder can substitute the key of a weaker circuit
 - Verification keys MUST be retrieved from trusted sources the verifier controls. `pullVkeyFunction` MUST NOT treat the reference as a filesystem path or fetch it as a URL
 - `pullVkeyFunction` SHOULD validate key authenticity
+- `zkproofsValidatedAgainstVkey` only means every attached proof verified. The verifier MUST still check that each required claim has a proof and that its public signals match its policy (Section 7.5, step 8)
 - Keys SHOULD be cached to reduce network requests
 
 **Presentation Binding:**
@@ -575,11 +583,15 @@ Implementations MUST support:
    - Encoding disclosures and zk-proofs as base64url
 
 3. **Verification:**
+   - Rejecting a JWT whose header `alg` is missing, `none`, or not in the verifier's allowlist
    - Verifying JWT signatures
+   - Enforcing `exp` and `nbf` when present in the payload
+   - Rejecting a disclosure of `iss`, `aud`, `exp` or `nbf`, or of a dotted name under one of them
    - Validating disclosure digests
    - Validating zk-proof structures
    - Verifying claim name binding
-   - Verifying Groth16 proofs
+   - Rejecting zk-proofs whose `verificationKeyRefernce` is not in the verifier's per-claim allowlist
+   - Verifying Groth16 proofs, and rejecting the presentation when they cannot be verified
 
 ### 9.2 Optional Features
 
@@ -706,6 +718,14 @@ const verification = await verifyPresentation(presentation, verifyJWT, {
 //   zkproofs: [{ proof: {...}, publicSignals: [...], ... }],
 //   zkproofsValidatedAgainstVkey: true
 // }
+
+// Step 8 of Section 7.5: check what the proof states, not just that it
+// verified.
+const balanceProof = verification.valid
+  ? verification.zkproofs?.find((zkproof) => zkproof.claimName === 'balance')
+  : undefined
+const balanceAboveRequested =
+  balanceProof !== undefined && balanceProof.publicSignals[2] === '500000'
 ```
 
 ---
