@@ -9,9 +9,11 @@ permissions:
   contents: read
 jobs:
   dart-pipeline:
-    # Pinned to a commit: a branch ref would let anyone who can move it run
-    # with this repo's secrets. The called workflow declares no `secrets:`
-    # block, so an explicit list is not accepted; keep `inherit` until it does.
+    # Pinned to a commit so moving a branch cannot change what runs here.
+    # This does not pin what the called workflow calls in turn (for example
+    # its security scanner at @main), which still gets every secret. It
+    # declares no `secrets:` block, so an explicit list is not accepted; keep
+    # `inherit` until it does.
     uses: affinidi/pipeline-dart/.github/workflows/release.yaml@749ff543701eaff01796169ec8787aed95acbdb8 # feat/dart_template
     secrets: inherit
     with:
