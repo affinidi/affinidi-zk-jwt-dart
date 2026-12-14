@@ -7,7 +7,6 @@ on:
 jobs:
   dart-pipeline:
     uses: affinidi/pipeline-dart/.github/workflows/publish.yaml@09fa35547ead0582193a159eef0ef6d7cab6764c # main
-    secrets: inherit
     with:
       publish: true
       flutter-version: 3.38.1

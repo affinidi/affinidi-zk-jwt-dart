@@ -20,7 +20,8 @@ export 'src/core.dart'
 export 'src/hash.dart'
     show base64urlDecode, base64urlEncode, poseidonHash, stringToBits;
 export 'src/holder.dart' show createPresentation, extractDisclosedClaims;
-export 'src/issuer.dart' show SignFunction, createZKJWT;
+export 'src/issuer.dart'
+    show SignFunction, createZKJWT, plainPayloadClaims, zkJwtType;
 export 'src/rust_eddsa_helper_ffi.dart' show RustEddsaHelperFfi;
 export 'src/verifier.dart'
     show
@@ -28,4 +29,5 @@ export 'src/verifier.dart'
         VerifyFunction,
         VerifyZkproofFunction,
         defaultAllowedAlgorithms,
+        defaultMaxZkproofs,
         verifyPresentation;

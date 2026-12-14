@@ -6,6 +6,7 @@ import 'dart:convert';
 
 import 'core.dart';
 import 'hash.dart';
+import 'issuer.dart' show plainPayloadClaims, zkJwtType;
 
 /// Verifies the signature of an issuer-signed JWT string.
 typedef VerifyFunction = Future<bool> Function(String jwt);
@@ -30,7 +31,11 @@ Map<String, dynamic> _invalid(String error) => <String, dynamic>{
 
 /// JWT `alg` values [verifyPresentation] accepts unless the caller passes its
 /// own `allowedAlgorithms`.
-const defaultAllowedAlgorithms = <String>{'ES256', 'EdDSA'};
+const defaultAllowedAlgorithms = <String>{'ES256', 'EdDSA', 'Ed25519'};
+
+/// The most zk-proofs [verifyPresentation] accepts in one presentation unless
+/// the caller passes its own `maxZkproofs`.
+const defaultMaxZkproofs = 16;
 
 /// Verifies a ZK-JWT [presentation].
 ///
@@ -39,7 +44,10 @@ const defaultAllowedAlgorithms = <String>{'ES256', 'EdDSA'};
 /// Zero-knowledge proofs are verified fail-closed: a presentation that carries
 /// one or more zk-proofs is rejected unless [pullVkeyFunction],
 /// [verifyZkproof] and [trustedVkeys] are all supplied, and every proof
-/// verifies. A presentation without zk-proofs needs none of them.
+/// verifies. A presentation without zk-proofs needs none of them. A
+/// presentation with more than [maxZkproofs] zk-proofs (by default
+/// [defaultMaxZkproofs]), or with the same proof statement (reference and
+/// public signals) twice, is rejected before any key is pulled.
 ///
 /// The `verificationKeyRefernce` inside a zk-proof is chosen by the holder, so
 /// a malicious holder could point it at a vkey for a weaker or trivial
@@ -49,18 +57,29 @@ const defaultAllowedAlgorithms = <String>{'ES256', 'EdDSA'};
 /// not in the allowed set, is rejected before the key is pulled.
 /// [pullVkeyFunction] should resolve a reference only from a source the
 /// verifier controls (never a holder-supplied path or URL).
+/// This function waits as long as the callbacks do, so [verifyFunction],
+/// [pullVkeyFunction] and [verifyZkproof] should apply their own timeouts.
 ///
 /// The issuer JWT is also checked before it is trusted:
 /// - its header `alg` must be one of [allowedAlgorithms] (by default
 ///   [defaultAllowedAlgorithms]); `none` is always rejected. [verifyFunction]
 ///   should still verify the signature with an algorithm it pins itself.
-/// - `exp` and `nbf`, when present, must be NumericDate values, and the token
+/// - its header `typ` must be [zkJwtType], and a header with `crit` is
+///   rejected, since no critical extensions are supported (RFC 8725,
+///   section 3.11; RFC 7515, section 4.1.11).
+/// - `exp` and `nbf` are read from the plain payload only, not from
+///   disclosures. When present they must be NumericDate values, and the token
 ///   is rejected once `exp` has passed or while `nbf` is still in the future.
 ///   With [requireExpiration], a token without `exp` is rejected too.
+///   A presentation that discloses a [plainPayloadClaims] claim (as
+///   credentials issued by 1.x could), or a dotted name under one such as
+///   `aud.x`, is rejected before any digest is computed.
 ///   [now] defaults to the current UTC time, and [clockSkew], which must not
 ///   be negative, widens both bounds.
-/// - when [expectedAudience] is given, `aud` (a string or a list of strings)
-///   must contain it.
+/// - a JWT with `aud` (a string or a list of strings) is accepted only when
+///   [expectedAudience] is given and `aud` contains it (RFC 7519, section
+///   4.1.3). A JWT without `aud` is accepted unless [expectedAudience] is
+///   given.
 ///
 /// A presentation is not signed by the holder, so nothing here prevents
 /// replay to the same audience before `exp`; use a nonce or holder binding
@@ -71,7 +90,20 @@ const defaultAllowedAlgorithms = <String>{'ES256', 'EdDSA'};
 /// (`true` only when at least one zk-proof was present and every one
 /// verified). On failure it includes an `error` message.
 ///
-/// Throws an [ArgumentError] when [clockSkew] is negative.
+/// A verified zk-proof only shows that its circuit ran on a claim whose digest
+/// the issuer signed in `_sd`; this function does not check what the proof
+/// states. The holder chooses
+/// which claims to prove and the circuit's public inputs (a threshold, for
+/// example), and a circuit that outputs a result flag instead of
+/// constraining the predicate can prove a flag of `0`. Callers MUST find
+/// a proof in `zkproofs` for every claim they require, and MUST check its
+/// public signals after the first two against their own policy.
+///
+/// Throws an [ArgumentError] when [clockSkew] is negative or [maxZkproofs]
+/// is below one. Malformed input
+/// and exceptions from the callbacks produce `valid: false` instead; the
+/// `error` text never includes a callback's exception, so log it in the
+/// callback if you need it.
 Future<Map<String, dynamic>> verifyPresentation(
   String presentation,
   VerifyFunction verifyFunction, {
@@ -83,9 +115,13 @@ Future<Map<String, dynamic>> verifyPresentation(
   bool requireExpiration = false,
   DateTime? now,
   Duration clockSkew = Duration.zero,
+  int maxZkproofs = defaultMaxZkproofs,
 }) async {
   if (clockSkew.isNegative) {
     throw ArgumentError.value(clockSkew, 'clockSkew', 'must not be negative');
+  }
+  if (maxZkproofs < 1) {
+    throw ArgumentError.value(maxZkproofs, 'maxZkproofs', 'must be positive');
   }
 
   if (presentation.trim().isEmpty) {
@@ -132,8 +168,7 @@ Future<Map<String, dynamic>> verifyPresentation(
     return _invalid('Failed to decode JWT: $e');
   }
 
-  final hashAlg = payload['_sd_alg'] as String?;
-  if (hashAlg != 'poseidon-v1') {
+  if (payload['_sd_alg'] != 'poseidon-v1') {
     return _invalid(
       'Unsupported or missing hash algorithm. '
       'Expected: poseidon-v1 in payload',
@@ -147,8 +182,20 @@ Future<Map<String, dynamic>> verifyPresentation(
   if (!allowedAlgorithms.contains(alg)) {
     return _invalid('JWT alg "$alg" is not allowed');
   }
+  if (header['typ'] != zkJwtType) {
+    return _invalid('JWT typ must be "$zkJwtType"');
+  }
+  if (header.containsKey('crit')) {
+    return _invalid('JWT crit header is not supported');
+  }
 
-  if (!await verifyFunction(issuerSignedJWT)) {
+  final bool signatureValid;
+  try {
+    signatureValid = await verifyFunction(issuerSignedJWT);
+  } on Object {
+    return _invalid('JWT signature verification failed');
+  }
+  if (!signatureValid) {
     return _invalid('JWT signature verification failed');
   }
 
@@ -163,11 +210,32 @@ Future<Map<String, dynamic>> verifyPresentation(
     return _invalid(claimsError);
   }
 
-  final sdArray =
-      (payload['_sd'] as List<dynamic>?)?.map((e) => e.toString()).toList() ??
-      <String>[];
+  final sd = payload['_sd'];
+  if (sd != null && sd is! List<dynamic>) {
+    return _invalid('JWT _sd is not an array');
+  }
+  final sdArray = <String>[
+    for (final digest in sd as List<dynamic>? ?? <dynamic>[]) digest.toString(),
+  ];
 
+  final decodedDisclosures = <Map<String, dynamic>>[];
   for (final disclosure in disclosures) {
+    final Map<String, dynamic> decoded;
+    try {
+      decoded = decodeDisclosure(disclosure);
+    } on Object catch (e) {
+      return _invalid('Failed to decode disclosure: $e');
+    }
+    final name = decoded['name'];
+    if (name != null && name is! String) {
+      return _invalid('Disclosure claim name is not a string');
+    }
+    // Check the first segment too: `_setNested` writes `aud.x` under `aud`.
+    if (name is String && plainPayloadClaims.contains(name.split('.').first)) {
+      return _invalid(
+        'Disclosure of "$name" is not allowed; it must be in the plain payload',
+      );
+    }
     try {
       final digest = await createDigest(disclosure);
       if (!sdArray.contains(digest)) {
@@ -176,6 +244,7 @@ Future<Map<String, dynamic>> verifyPresentation(
     } on Object catch (e) {
       return _invalid('Failed to process disclosure: $e');
     }
+    decodedDisclosures.add(decoded);
   }
 
   final encodedZkproofs = zkproofs
@@ -183,6 +252,12 @@ Future<Map<String, dynamic>> verifyPresentation(
       .toList();
   var verifiedZkproofs = <Map<String, dynamic>>[];
   if (encodedZkproofs.isNotEmpty) {
+    if (encodedZkproofs.length > maxZkproofs) {
+      return _invalid(
+        'Presentation carries ${encodedZkproofs.length} zkproofs; at most '
+        '$maxZkproofs are accepted',
+      );
+    }
     if (pullVkeyFunction == null || verifyZkproof == null) {
       return _invalid(
         'Presentation carries zkproofs but pullVkeyFunction and '
@@ -209,11 +284,17 @@ Future<Map<String, dynamic>> verifyPresentation(
   }
 
   final claims = <String, dynamic>{};
-  for (final disclosure in disclosures) {
-    final decoded = decodeDisclosure(disclosure);
-    final name = decoded['name'] as String?;
-    if (name != null) {
+  for (final decoded in decodedDisclosures) {
+    final name = decoded['name'];
+    if (name is! String) {
+      continue;
+    }
+    try {
       _setNested(claims, name, decoded['value']);
+    } on Object {
+      return _invalid(
+        'Disclosure "$name" conflicts with another disclosed claim',
+      );
     }
   }
 
@@ -249,16 +330,17 @@ Future<({List<Map<String, dynamic>> zkproofs, String? error})> _verifyZkproofs(
   ) => (zkproofs: const <Map<String, dynamic>>[], error: error);
 
   final decodedZkproofs = <Map<String, dynamic>>[];
+  final seenStatements = <String>{};
   for (final encodedZkproof in encodedZkproofs) {
     try {
       final zkproof =
           jsonDecode(utf8.decode(base64urlDecode(encodedZkproof)))
               as Map<String, dynamic>;
 
-      if (!zkproof.containsKey('proof') ||
-          !zkproof.containsKey('publicSignals') ||
-          !zkproof.containsKey('verificationKeyRefernce') ||
-          !zkproof.containsKey('claimName')) {
+      if (zkproof['proof'] is! Map<String, dynamic> ||
+          zkproof['publicSignals'] is! List<dynamic> ||
+          zkproof['verificationKeyRefernce'] is! String ||
+          zkproof['claimName'] is! String) {
         return failure(
           'Invalid zkproof structure. Expected: { proof: {}, '
           'publicSignals: [], verificationKeyRefernce, claimName }',
@@ -300,6 +382,12 @@ Future<({List<Map<String, dynamic>> zkproofs, String? error})> _verifyZkproofs(
         );
       }
 
+      // The same statement proved twice adds nothing but verification work.
+      final statement = jsonEncode(<Object>[reference, publicSignals]);
+      if (!seenStatements.add(statement)) {
+        return failure('Duplicate zkproof for claim "$claimName"');
+      }
+
       decodedZkproofs.add(zkproof);
     } on Object catch (e) {
       return failure('Failed to decode zkproof: $e');
@@ -311,17 +399,21 @@ Future<({List<Map<String, dynamic>> zkproofs, String? error})> _verifyZkproofs(
     final Map<String, dynamic> vkey;
     try {
       vkey = await pullVkeyFunction(reference);
-    } on Object catch (e) {
-      return failure(
-        'Failed to pull verification key $reference for zkproof: error: $e',
-      );
+    } on Object {
+      return failure('Failed to pull verification key $reference for zkproof');
     }
 
     final proof = decodedZkproof['proof'] as Map<String, dynamic>;
     final publicSignals = (decodedZkproof['publicSignals'] as List<dynamic>)
         .map((e) => e.toString())
         .toList();
-    if (!await verifyZkproof(vkey, publicSignals, proof)) {
+    final bool verified;
+    try {
+      verified = await verifyZkproof(vkey, publicSignals, proof);
+    } on Object {
+      return failure('Failed to validate zkproof $reference');
+    }
+    if (!verified) {
       return failure('Failed to validate zkproof $reference');
     }
   }
@@ -329,7 +421,7 @@ Future<({List<Map<String, dynamic>> zkproofs, String? error})> _verifyZkproofs(
   return (zkproofs: decodedZkproofs, error: null);
 }
 
-/// Checks `exp`, `nbf` and, when [expectedAudience] is given, `aud`.
+/// Checks `exp`, `nbf` and `aud`.
 /// Returns an error message, or `null` when the claims are acceptable.
 String? _checkRegisteredClaims(
   Map<String, dynamic> payload, {
@@ -365,7 +457,11 @@ String? _checkRegisteredClaims(
     }
   }
 
-  if (expectedAudience != null) {
+  if (expectedAudience == null) {
+    if (payload.containsKey('aud')) {
+      return 'JWT has aud but no expectedAudience was given';
+    }
+  } else {
     final aud = payload['aud'];
     final matches = switch (aud) {
       final String value => value == expectedAudience,

@@ -266,6 +266,20 @@ void main() {
         ))['valid'],
         isTrue,
       );
+      expect(
+        (await verify(
+          _jwt({'exp': nowSeconds - 30}),
+          clockSkew: skew,
+        ))['valid'],
+        isFalse,
+      );
+      expect(
+        (await verify(
+          _jwt({'nbf': nowSeconds + 31}),
+          clockSkew: skew,
+        ))['valid'],
+        isFalse,
+      );
     });
 
     test('rejects exp and nbf that are not numbers', () async {
@@ -273,9 +287,8 @@ void main() {
       expect((await verify(_jwt({'nbf': true})))['valid'], isFalse);
     });
 
-    test('checks aud only when an expected audience is given', () async {
+    test('checks aud against the expected audience', () async {
       final token = _jwt({'aud': 'verifier-a'});
-      expect((await verify(token))['valid'], isTrue);
       expect(
         (await verify(token, expectedAudience: 'verifier-a'))['valid'],
         isTrue,
@@ -293,6 +306,24 @@ void main() {
         (await verify(token, expectedAudience: 'verifier-b'))['valid'],
         isTrue,
       );
+    });
+
+    test('rejects an aud when no audience is expected', () async {
+      for (final aud in <Object>[
+        'verifier-a',
+        <String>['verifier-a'],
+      ]) {
+        final result = await verify(_jwt({'aud': aud}));
+        expect(result['valid'], isFalse, reason: '$aud');
+        expect(
+          result['error'],
+          'JWT has aud but no expectedAudience was given',
+        );
+      }
+    });
+
+    test('accepts a JWT without aud when no audience is expected', () async {
+      expect((await verify(_jwt({})))['valid'], isTrue);
     });
 
     test('rejects a missing aud when an audience is expected', () async {
@@ -327,8 +358,8 @@ void main() {
       );
     });
 
-    test('accepts only ES256 and EdDSA by default', () async {
-      for (final alg in ['ES256', 'EdDSA']) {
+    test('accepts only ES256, EdDSA and Ed25519 by default', () async {
+      for (final alg in ['ES256', 'EdDSA', 'Ed25519']) {
         final result = await verify(
           _jwt({}, header: {'alg': alg, 'typ': 'zk+jwt'}),
         );
@@ -364,6 +395,105 @@ void main() {
       );
     });
 
+    test('rejects a non-string _sd_alg without throwing', () async {
+      final result = await verify(_jwt({'_sd_alg': 1}));
+      expect(result['valid'], isFalse);
+      expect(result['error'], contains('poseidon-v1'));
+    });
+
+    test('rejects a non-array _sd without throwing', () async {
+      final result = await verify(_jwt({'_sd': 'x'}));
+      expect(result['valid'], isFalse);
+      expect(result['error'], 'JWT _sd is not an array');
+    });
+
+    test('returns an error when verifyFunction throws', () async {
+      final result = await verifyPresentation(
+        _jwt({}),
+        (jwt) => throw StateError('bad key'),
+      );
+      expect(result['valid'], isFalse);
+      expect(result['error'], 'JWT signature verification failed');
+    });
+
+    test('rejects a JWT whose signature does not verify', () async {
+      final result = await verifyPresentation(_jwt({}), (jwt) async => false);
+      expect(result['valid'], isFalse);
+      expect(result['error'], 'JWT signature verification failed');
+    });
+
+    test('rejects a disclosed iss, aud, exp or nbf before hashing', () async {
+      // Refused before the digest is computed, so no Poseidon FFI is needed.
+      for (final name in plainPayloadClaims) {
+        final disclosure = createDisclosure(generateSalt(), name, 1);
+        final result = await verify('${_jwt({})}~$disclosure');
+        expect(result['valid'], isFalse, reason: name);
+        expect(result['error'], contains('"$name" is not allowed'));
+      }
+    });
+
+    test('rejects a dotted disclosure under iss, aud, exp or nbf', () async {
+      for (final name in plainPayloadClaims) {
+        final disclosure = createDisclosure(generateSalt(), '$name.x', 1);
+        final result = await verify('${_jwt({})}~$disclosure');
+        expect(result['valid'], isFalse, reason: name);
+        expect(result['error'], contains('"$name.x" is not allowed'));
+      }
+    });
+
+    test('rejects a JWT whose header is not JSON', () async {
+      final parts = _jwt({}).split('.');
+      final header = base64urlEncode(utf8.encode('not json'));
+      final result = await verify('$header.${parts[1]}.${parts[2]}');
+      expect(result['valid'], isFalse);
+      expect(result['error'], startsWith('Failed to decode JWT'));
+    });
+
+    test('rejects a disclosure that is not a JSON array', () async {
+      final disclosure = base64urlEncode(
+        Uint8List.fromList(utf8.encode(jsonEncode(<String, Object>{}))),
+      );
+      final result = await verify('${_jwt({})}~$disclosure');
+      expect(result['valid'], isFalse);
+      expect(result['error'], startsWith('Failed to decode disclosure'));
+    });
+
+    test('rejects a JWT whose typ is missing or not zk+jwt', () async {
+      for (final header in <Map<String, dynamic>>[
+        {'alg': 'ES256'},
+        {'alg': 'ES256', 'typ': 'JWT'},
+        {'alg': 'ES256', 'typ': 'vc+sd-jwt'},
+      ]) {
+        final result = await verify(_jwt({}, header: header));
+        expect(result['valid'], isFalse, reason: '$header');
+        expect(result['error'], 'JWT typ must be "zk+jwt"');
+      }
+    });
+
+    test('rejects a JWT with a crit header', () async {
+      final result = await verify(
+        _jwt(
+          {},
+          header: {
+            'alg': 'ES256',
+            'typ': 'zk+jwt',
+            'crit': <String>['exp'],
+          },
+        ),
+      );
+      expect(result['valid'], isFalse);
+      expect(result['error'], 'JWT crit header is not supported');
+    });
+
+    test('rejects a disclosure whose claim name is not a string', () async {
+      final disclosure = base64urlEncode(
+        Uint8List.fromList(utf8.encode(jsonEncode(<Object>['salt', 1, 2]))),
+      );
+      final result = await verify('${_jwt({})}~$disclosure');
+      expect(result['valid'], isFalse);
+      expect(result['error'], 'Disclosure claim name is not a string');
+    });
+
     test('throws on a negative clockSkew', () {
       expect(
         () => verify(_jwt({}), clockSkew: const Duration(seconds: -1)),
@@ -380,24 +510,6 @@ void main() {
     late int pullCalls;
     late int verifyCalls;
 
-    // A forged proof: junk `proof`, but a digest that is in `_sd` and a
-    // matching claim-name hash, so it passes every structural check.
-    String presentation({String claimName = 'balance'}) {
-      final zkproof = <String, dynamic>{
-        'proof': <String, dynamic>{'pi_a': <String>[]},
-        'publicSignals': <String>[
-          digest,
-          fieldReduce(hashClaimName(claimName)).toString(),
-        ],
-        'verificationKeyRefernce': 'vkey-1',
-        'claimName': claimName,
-      };
-      final encoded = base64urlEncode(
-        Uint8List.fromList(utf8.encode(jsonEncode(zkproof))),
-      );
-      return '${_jwt({}, sd: <String>[digest])}*$encoded';
-    }
-
     Future<Map<String, dynamic>> pull(String reference) async {
       pullCalls++;
       return <String, dynamic>{'ref': reference};
@@ -411,6 +523,46 @@ void main() {
       verifyCalls++;
       return true;
     }
+
+    // A forged proof: junk `proof`, but a digest that is in `_sd` and a
+    // matching claim-name hash, so it passes every structural check.
+    Map<String, dynamic> zkproof({
+      String claimName = 'balance',
+      String reference = 'vkey-1',
+      Object? proof,
+    }) => <String, dynamic>{
+      'proof': proof ?? <String, dynamic>{'pi_a': <String>[]},
+      'publicSignals': <String>[
+        digest,
+        fieldReduce(hashClaimName(claimName)).toString(),
+      ],
+      'verificationKeyRefernce': reference,
+      'claimName': claimName,
+    };
+
+    String presentationOf(List<Map<String, dynamic>> zkproofs) {
+      final encoded = zkproofs.map(
+        (zkproof) => base64urlEncode(
+          Uint8List.fromList(utf8.encode(jsonEncode(zkproof))),
+        ),
+      );
+      return '${_jwt({}, sd: <String>[digest])}*${encoded.join('*')}';
+    }
+
+    String presentation({String claimName = 'balance', Object? proof}) =>
+        presentationOf([zkproof(claimName: claimName, proof: proof)]);
+
+    Future<Map<String, dynamic>> verifyFully(
+      String token, {
+      PullVkeyFunction? pullVkeyFunction,
+      VerifyZkproofFunction? verifyZkproof,
+    }) => verifyPresentation(
+      token,
+      _acceptSignature,
+      pullVkeyFunction: pullVkeyFunction ?? pull,
+      verifyZkproof: verifyZkproof ?? acceptAll,
+      trustedVkeys: trusted,
+    );
 
     setUp(() {
       pullCalls = 0;
@@ -487,6 +639,33 @@ void main() {
       expect(result['error'], contains('Failed to validate zkproof'));
     });
 
+    test('rejects a proof that is not an object', () async {
+      final result = await verifyPresentation(
+        presentation(proof: 'x'),
+        _acceptSignature,
+        pullVkeyFunction: pull,
+        verifyZkproof: acceptAll,
+        trustedVkeys: trusted,
+      );
+      expect(result['valid'], isFalse);
+      expect(result['error'], contains('Invalid zkproof structure'));
+      expect(verifyCalls, 0);
+    });
+
+    test('returns an error when verifyZkproof throws', () async {
+      final result = await verifyPresentation(
+        presentation(),
+        _acceptSignature,
+        pullVkeyFunction: pull,
+        verifyZkproof: (vkey, publicSignals, proof) =>
+            throw const FormatException('bad proof'),
+        trustedVkeys: trusted,
+      );
+      expect(result['valid'], isFalse);
+      expect(result['error'], contains('Failed to validate zkproof'));
+      expect(result['error'], isNot(contains('bad proof')));
+    });
+
     test('rejects a claim absent from trustedVkeys', () async {
       final result = await verifyPresentation(
         presentation(claimName: 'age'),
@@ -498,6 +677,120 @@ void main() {
       expect(result['valid'], isFalse);
       expect(result['error'], contains('Untrusted verification key'));
       expect(pullCalls, 0);
+    });
+
+    test('rejects zkproofs whose fields have the wrong type', () async {
+      final malformed = <Map<String, dynamic>>[
+        {...zkproof(), 'publicSignals': 'x'},
+        {...zkproof(), 'verificationKeyRefernce': 1},
+        zkproof()..remove('claimName'),
+      ];
+      for (final bad in malformed) {
+        final result = await verifyFully(presentationOf([bad]));
+        expect(result['valid'], isFalse);
+        expect(result['error'], contains('Invalid zkproof structure'));
+      }
+    });
+
+    test('rejects fewer than two publicSignals', () async {
+      final result = await verifyFully(
+        presentationOf([
+          {
+            ...zkproof(),
+            'publicSignals': <String>[digest],
+          },
+        ]),
+      );
+      expect(result['valid'], isFalse);
+      expect(result['error'], contains('at least 2 elements'));
+    });
+
+    test('rejects a digest that is not in _sd', () async {
+      final result = await verifyFully(
+        presentationOf([
+          {
+            ...zkproof(),
+            'publicSignals': <String>[
+              '999',
+              fieldReduce(hashClaimName('balance')).toString(),
+            ],
+          },
+        ]),
+      );
+      expect(result['valid'], isFalse);
+      expect(result['error'], contains('not found in _sd'));
+    });
+
+    test('rejects a claim name that does not match its digest', () async {
+      final result = await verifyFully(
+        presentationOf([
+          {...zkproof(), 'claimName': 'age'},
+        ]),
+      );
+      expect(result['valid'], isFalse);
+      expect(result['error'], contains('Claim name hash mismatch'));
+    });
+
+    test('rejects a reference outside the allowlist for the claim', () async {
+      final result = await verifyFully(
+        presentationOf([zkproof(reference: 'vkey-2')]),
+      );
+      expect(result['valid'], isFalse);
+      expect(result['error'], contains('Untrusted verification key'));
+      expect(pullCalls, 0);
+    });
+
+    test('rejects when any one of several proofs fails', () async {
+      final second = zkproof();
+      second['publicSignals'] = <String>[
+        ...second['publicSignals'] as List<String>,
+        '1',
+      ];
+      final result = await verifyFully(
+        presentationOf([zkproof(), second]),
+        verifyZkproof: (vkey, publicSignals, proof) async => ++verifyCalls < 2,
+      );
+      expect(result['valid'], isFalse);
+      expect(verifyCalls, 2);
+    });
+
+    test('rejects the same proof attached twice', () async {
+      final result = await verifyFully(presentationOf([zkproof(), zkproof()]));
+      expect(result['valid'], isFalse);
+      expect(result['error'], 'Duplicate zkproof for claim "balance"');
+      expect(pullCalls, 0);
+      expect(verifyCalls, 0);
+    });
+
+    test('rejects more zkproofs than maxZkproofs', () async {
+      final result = await verifyPresentation(
+        presentationOf([zkproof(), zkproof(), zkproof()]),
+        _acceptSignature,
+        pullVkeyFunction: pull,
+        verifyZkproof: acceptAll,
+        trustedVkeys: trusted,
+        maxZkproofs: 2,
+      );
+      expect(result['valid'], isFalse);
+      expect(result['error'], contains('at most 2 are accepted'));
+      expect(pullCalls, 0);
+    });
+
+    test('throws on a maxZkproofs below one', () {
+      expect(
+        () => verifyPresentation(_jwt({}), _acceptSignature, maxZkproofs: 0),
+        throwsArgumentError,
+      );
+    });
+
+    test('returns an error when pullVkeyFunction throws', () async {
+      final result = await verifyFully(
+        presentation(),
+        pullVkeyFunction: (reference) => throw StateError('offline'),
+      );
+      expect(result['valid'], isFalse);
+      expect(result['error'], contains('Failed to pull verification key'));
+      expect(result['error'], isNot(contains('offline')));
     });
 
     test('presentations without zkproofs need no zk options', () async {
@@ -514,15 +807,55 @@ void main() {
   });
 
   group('createZKJWT', () {
-    test('rejects alg none', () {
-      expect(
-        () => createZKJWT(
-          <String, dynamic>{},
-          (data) async => Uint8List(0),
-          algorithm: 'none',
-        ),
-        throwsArgumentError,
+    // Only verifier-checked claims, which stay plain, so no Poseidon hashing
+    // is needed.
+    final now = DateTime.utc(2026, 1, 1);
+    final nowSeconds = now.millisecondsSinceEpoch ~/ 1000;
+
+    Future<Uint8List> sign(String data) async => Uint8List(0);
+
+    test('rejects an empty or none alg', () {
+      for (final alg in ['', 'none', 'NONE']) {
+        expect(
+          () => createZKJWT(<String, dynamic>{}, sign, algorithm: alg),
+          throwsArgumentError,
+          reason: alg,
+        );
+      }
+    });
+
+    test('writes the chosen alg to the header', () async {
+      final issued = await createZKJWT(
+        <String, dynamic>{},
+        sign,
+        algorithm: 'EdDSA',
       );
+      final encodedHeader = (issued['zkJwt'] as String).split('.').first;
+      final header =
+          jsonDecode(utf8.decode(base64urlDecode(encodedHeader)))
+              as Map<String, dynamic>;
+      expect(header['alg'], 'EdDSA');
+    });
+
+    test('keeps verifier-checked claims plain by default', () async {
+      final issued = await createZKJWT(<String, dynamic>{
+        'iss': 'issuer',
+        'aud': 'verifier-a',
+        'exp': nowSeconds - 1,
+        'nbf': nowSeconds - 60,
+      }, sign);
+      final payload = issued['payload'] as Map<String, dynamic>;
+      expect(payload.keys, containsAll(plainPayloadClaims));
+      expect(issued['disclosures'], isEmpty);
+
+      final result = await verifyPresentation(
+        issued['zkJwt'] as String,
+        _acceptSignature,
+        expectedAudience: 'verifier-a',
+        now: now,
+      );
+      expect(result['valid'], isFalse);
+      expect(result['error'], 'JWT has expired');
     });
   });
 }
