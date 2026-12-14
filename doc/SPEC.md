@@ -196,7 +196,7 @@ A zero-knowledge proof is a base64url-encoded JSON object:
     "additionalSignal2",
     ...
   ],
-  "verificationKeyRefernce": "path/to/vkey.json",
+  "verificationKeyRefernce": "GreaterThen.groth16.v1",
   "claimName": "balance"
 }
 ```
@@ -207,7 +207,7 @@ A zero-knowledge proof is a base64url-encoded JSON object:
   - `publicSignals[0]`: Digest (Poseidon hash of the disclosure)
   - `publicSignals[1]`: ClaimNameDigest (SHA-256 hash of claimName, field-reduced)
   - `publicSignals[2+]`: Additional public signals from the circuit
-- `verificationKeyRefernce`: Reference to the verification key (path, URI, or identifier)
+- `verificationKeyRefernce`: Identifier of the verification key. It is chosen by the holder, so verifiers MUST look it up only in their own allowlist and MUST NOT treat it as a path or URL (see Section 8.3)
 - `claimName`: The claim name this proof is for (REQUIRED)
 
 **Encoding:**
@@ -297,6 +297,7 @@ Base64url encoding follows RFC 4648 Section 5:
 **Input:**
 - Payload object with claims
 - Signing function for JWT
+- JWS algorithm the signing function uses (default `ES256`; MUST NOT be `none`)
 
 **Process:**
 1. For each claim to be selectively disclosed:
@@ -306,7 +307,7 @@ Base64url encoding follows RFC 4648 Section 5:
    - Replace claim in payload with `"..."`
    - Add digest to `_sd` array
 2. Add `_sd_alg: "poseidon-v1"` to payload
-3. Create JWT header with `typ: "zk+jwt"`
+3. Create JWT header with `alg` set to the signing algorithm and `typ: "zk+jwt"`
 4. Sign JWT: `header.payload` → signature
 5. Combine: `issuerSignedJWT~disclosure1~disclosure2~...`
 
@@ -341,7 +342,9 @@ Base64url encoding follows RFC 4648 Section 5:
 **Input:**
 - Presentation string
 - JWT verification function
-- Optional: vkey pull function, zk-proof verification function
+- Allowed JWT algorithms (`allowedAlgorithms`, default `ES256` and `EdDSA`)
+- Required when the presentation carries zk-proofs: vkey pull function (`pullVkeyFunction`), zk-proof verification function (`verifyZkproof`) and the per-claim vkey allowlist (`trustedVkeys`)
+- Optional: expected audience (`expectedAudience`), whether `exp` is required (`requireExpiration`, default false), current time (`now`, default the current UTC time), and a non-negative clock skew (`clockSkew`, default zero)
 
 **Process:**
 1. Parse presentation:
@@ -350,7 +353,12 @@ Base64url encoding follows RFC 4648 Section 5:
 2. Verify JWT:
    - Decode header and payload
    - Check `_sd_alg === "poseidon-v1"`
+   - Reject if header `alg` is missing, `none`, or not in `allowedAlgorithms`
    - Verify JWT signature
+   - Reject if `exp` is present and not a number, or `now >= exp + clockSkew`
+   - Reject if `exp` is absent and `requireExpiration` is set
+   - Reject if `nbf` is present and not a number, or `now < nbf - clockSkew`
+   - If `expectedAudience` is given, reject unless `aud` equals it (string) or contains it (array)
 3. Verify disclosures:
    - For each disclosure, compute digest
    - Verify digest is in `_sd` array
@@ -495,7 +503,8 @@ digest <== digestCreator.digest;
 - Salts prevent rainbow table attacks and ensure uniqueness
 
 **JWT Signing:**
-- Issuers MUST use cryptographically secure signing algorithms (e.g., ES256, RS256)
+- Issuers MUST use cryptographically secure signing algorithms (e.g., ES256, EdDSA) and MUST put the algorithm actually used in the header `alg`
+- Verifiers MUST accept only the algorithms they expect (`allowedAlgorithms`) and MUST verify the signature with an algorithm they pin, not the one named in the header
 - Private keys MUST be kept secure
 - Signature verification MUST be performed by verifiers
 
@@ -513,7 +522,7 @@ digest <== digestCreator.digest;
 
 **Replay Attacks:**
 - Presentations are not signed by holders (by design)
-- Applications SHOULD implement replay protection (e.g., nonces, timestamps)
+- Applications that need replay protection MUST add it in the surrounding protocol (e.g., nonces, holder binding, short `exp`)
 - Verifiers SHOULD track used presentations if replay prevention is required
 
 ### 8.3 Implementation Security
@@ -535,8 +544,9 @@ digest <== digestCreator.digest;
 - Keys SHOULD be cached to reduce network requests
 
 **Presentation Binding:**
-- The verifier rejects an issuer JWT whose header `alg` is missing or `none`, or not in `allowedAlgorithms` when given; whose `exp` has passed or whose `nbf` is in the future (with an optional `clockSkew`); and, when `expectedAudience` is given, whose `aud` does not contain it
-- The verifier does not check a nonce or holder binding, so a presentation can be replayed to the same audience until it expires. Applications that need replay protection MUST add it (see Replay Attacks in Section 8.2)
+- The verifier checks the issuer JWT `alg`, `exp`, `nbf` and, when asked, `aud` as described in Section 6.3, step 2
+- An issuer JWT without `exp` never expires unless the verifier sets `requireExpiration`
+- The verifier does not check a nonce or holder binding, so a presentation can be replayed to the same audience until it expires (see Replay Attacks in Section 8.2)
 
 ### 8.4 Known Limitations
 
@@ -667,7 +677,7 @@ const presentation = await createPresentation(
 )
 
 // Result:
-// "eyJ...~WyJzYWx0NSIsInRpbWVzdGFtcCIsMTc2ODU1ODcyNDk3OV0~WyJzYWx0NiIsInN0YXR1cyIsMV0*eyJwcm9vZiI6ey4uLn0sInB1YmxpY1NpZ25hbHMiOlsuLi5dLCJ2ZXJpZmljYXRpb25LZXlSZWZlcm5jZSI6Ii9wYXRoL3RvL0dyZWF0ZXJUaGVuLmdyb3RoMTYudmtleS5qc29uIiwiY2xhaW1OYW1lIjoiYmFsYW5jZSJ9"
+// "eyJ...~WyJzYWx0NSIsInRpbWVzdGFtcCIsMTc2ODU1ODcyNDk3OV0~WyJzYWx0NiIsInN0YXR1cyIsMV0*eyJwcm9vZiI6ey4uLn0sInB1YmxpY1NpZ25hbHMiOlsuLi5dLCJ2ZXJpZmljYXRpb25LZXlSZWZlcm5jZSI6IkdyZWF0ZXJUaGVuLmdyb3RoMTYudjEiLCJjbGFpbU5hbWUiOiJiYWxhbmNlIn0"
 ```
 
 ### 10.4 Verification

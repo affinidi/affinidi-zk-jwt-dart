@@ -46,7 +46,7 @@ Future<Uint8List> _mockSign(String data) async {
 // Demo-only verification matching `_mockSign`: it recomputes the digest over
 // `header.payload`, so a token whose header or payload was changed is
 // rejected. A real verifier checks the issuer's signature with the issuer's
-// public key and a pinned `alg` (pass `allowedAlgorithms` too).
+// public key and an algorithm it pins itself.
 Future<bool> _mockVerify(String jwt) async {
   final parts = jwt.split('.');
   if (parts.length != 3) return false;
@@ -118,19 +118,6 @@ Future<void> main() async {
     const JsonEncoder.withIndent('  ').convert(claimThresholdCircuitInputs),
   );
 
-  // 5. Verifying a presentation that carries the resulting proof. Proofs are
-  // verified fail-closed: without all three zk options the presentation is
-  // rejected. Pin the accepted vkey per claim, resolve it from a registry you
-  // control, and verify with a real Groth16 verifier:
-  //
-  //   final result = await verifyPresentation(
-  //     presentationWithProof,
-  //     verifyIssuerSignature,
-  //     trustedVkeys: {'balance': {'ClaimThreshold.vkey'}},
-  //     pullVkeyFunction: (ref) async => vkeyRegistry[ref]!,
-  //     verifyZkproof: (vkey, signals, proof) =>
-  //         groth16.verify(vkey, signals, proof),
-  //   );
-  //   final ok = result['valid'] == true &&
-  //       result['zkproofsValidatedAgainstVkey'] == true;
+  // A presentation that carries the resulting proof is verified fail-closed:
+  // see "3. Verifier: Verify a Presentation" in README.md.
 }

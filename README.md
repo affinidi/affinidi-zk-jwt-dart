@@ -36,13 +36,13 @@ The lifecycle of a ZK-JWT credential involves three roles:
 
 1. **Issuer Flow (`createZKJWT`):** The issuer processes the payload's claims into Poseidon-hashed disclosures, builds the `_sd` array and `poseidon-v1`-tagged JWT payload, and signs it with a caller-supplied signing function.
 2. **Holder Flow (`createPresentation` / `extractDisclosedClaims`):** The holder selects which disclosures to reveal for a given verifier, optionally attaches zero-knowledge proofs, and produces the presentation string.
-3. **Verifier Flow (`verifyPresentation`):** The verifier checks the JWT signature, validates every disclosed digest against `_sd`, optionally validates attached zk-proofs against a verification key, and returns the recovered claims.
+3. **Verifier Flow (`verifyPresentation`):** The verifier checks the issuer JWT's `alg`, signature, `exp` and `nbf` (and `aud` when asked), validates every disclosed digest against `_sd`, verifies every attached zk-proof against a verification key from its own allowlist (rejecting the presentation if it cannot), and returns the recovered claims.
 
 ## Supported Crypto
 
 - **Hash:** **Poseidon**, computed over the BN254 scalar field.
 - **Crypto Engine:** Poseidon hashing is performed via a **Rust Foreign Function Interface (FFI)** bridge (`affinidi-zkp-crypto-rs`), the same native engine used by [`affinidi-vc-zkp-dart`](https://github.com/affinidi/affinidi-vc-zkp-dart). This ensures optimal performance, memory safety, and reliable integration into Dart/Flutter applications.
-- **JWT signing:** Left to the caller via `SignFunction` / `VerifyFunction` callbacks - ZK-JWT does not mandate a specific signature algorithm.
+- **JWT signing:** Left to the caller via `SignFunction` / `VerifyFunction` callbacks. `createZKJWT` writes the `alg` you pass (default `ES256`) to the JWT header, and `verifyPresentation` accepts `ES256` and `EdDSA` unless you pass your own `allowedAlgorithms`.
 
 ## Disclosure & Digest Format
 
@@ -91,7 +91,7 @@ import 'package:crypto/crypto.dart';
 import 'package:zk_jwt/zk_jwt.dart';
 
 Future<Uint8List> signJwt(String data) async {
-  // Replace with a real signer (ES256, EdDSA, ...).
+  // Replace with a real signer that uses the `algorithm` passed below.
   return Uint8List.fromList(sha256.convert(utf8.encode(data)).bytes);
 }
 
@@ -102,7 +102,9 @@ final payload = <String, dynamic>{
   'email': 'john.doe@example.com',
 };
 
-final issued = await createZKJWT(payload, signJwt);
+// `algorithm` is written to the JWT header `alg`; it must match the
+// algorithm signJwt actually uses. The default is 'ES256'.
+final issued = await createZKJWT(payload, signJwt, algorithm: 'EdDSA');
 final zkJwt = issued['zkJwt'] as String; // '<jwt>~<disclosure1>~<disclosure2>~...'
 ```
 
@@ -137,12 +139,12 @@ final presentationWithProof = await createPresentation(
 ### 3. Verifier: Verify a Presentation
 
 `verifyJwt` must check the issuer's signature with the issuer's public key
-(for example ES256 or EdDSA), and pin the expected `alg`. Never accept a
-token just because it has three parts.
+and an algorithm it pins itself, not the one named in the token header.
+Never accept a token just because it has three parts.
 
 ```dart
 Future<bool> verifyJwt(String jwt) =>
-    myJwsVerifier.verify(jwt, issuerPublicKey, algorithm: 'ES256');
+    myJwsVerifier.verify(jwt, issuerPublicKey, algorithm: 'EdDSA');
 
 final result = await verifyPresentation(presentation, verifyJwt);
 
@@ -177,16 +179,28 @@ if (result['valid'] == true &&
 }
 ```
 
-The verifier rejects an issuer JWT whose header `alg` is missing or `none`,
-or, when you pass `allowedAlgorithms`, not in that set. It also rejects a JWT
-whose `exp` has passed or whose `nbf` is still in the future, and, when you
-pass `expectedAudience`, one whose `aud` does not contain it:
+Before calling `verifyJwt`, the verifier checks the issuer JWT header `alg`.
+It must be in `allowedAlgorithms`, which defaults to
+`defaultAllowedAlgorithms` (`ES256` and `EdDSA`). `none` is always rejected.
+Pass exactly the algorithm your issuer uses.
+
+After the signature check it rejects a JWT whose `exp` has passed or whose
+`nbf` is still in the future. These checks are optional:
+
+- `requireExpiration: true` also rejects a JWT that has no `exp`. Without it,
+  a credential issued without `exp` never expires. `createZKJWT` adds `exp`
+  only if you put it in the payload.
+- `expectedAudience` rejects a JWT whose `aud` does not contain the given
+  value. Without it, `aud` is not checked.
+
+`clockSkew` widens the `exp` and `nbf` bounds and must not be negative.
 
 ```dart
 final result = await verifyPresentation(
   presentation,
   verifyJwt,
-  allowedAlgorithms: {'ES256'},
+  allowedAlgorithms: {'EdDSA'},
+  requireExpiration: true,
   expectedAudience: 'https://verifier.example',
   clockSkew: const Duration(seconds: 30),
 );
