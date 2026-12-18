@@ -43,8 +43,16 @@ Future<Uint8List> _mockSign(String data) async {
   return Uint8List.fromList(sha256.convert(utf8.encode(data)).bytes);
 }
 
-// Demo-only verification: a real verifier checks the issuer signature.
-Future<bool> _mockVerify(String jwt) async => jwt.split('.').length == 3;
+// Demo-only verification matching `_mockSign`: it recomputes the digest over
+// `header.payload`, so a token whose header or payload was changed is
+// rejected. A real verifier checks the issuer's signature with the issuer's
+// public key and an algorithm it pins itself.
+Future<bool> _mockVerify(String jwt) async {
+  final parts = jwt.split('.');
+  if (parts.length != 3) return false;
+  final expected = base64urlEncode(await _mockSign('${parts[0]}.${parts[1]}'));
+  return parts[2] == expected;
+}
 
 Future<void> main() async {
   final payload = <String, dynamic>{
@@ -78,6 +86,7 @@ Future<void> main() async {
   // 4. Zero-knowledge proof: build inputs for the `ClaimThreshold` circuit
   // (example/circuits/ClaimThreshold.circom) to prove a claim satisfies a
   // threshold -- e.g. "balance >= 1000" - without revealing the balance.
+  // Its public signals are [digest, claimNameDigest, minThreshold].
   //
   // The circuit recomputes the same digest as `createDigestFromArray`:
   //   digest = Poseidon([claimNameDigest, salt, value])
@@ -94,19 +103,22 @@ Future<void> main() async {
   ]);
 
   final claimThresholdCircuitInputs = <String, Object?>{
-    // Public circuit inputs.
-    'claimNameDigest': claimNameDigest.toString(),
+    // Public circuit input.
     'minThreshold': minThreshold.toString(),
-    // Private circuit inputs.
+    // Private circuit inputs; claimNameDigest is exposed as an output.
+    'claimNameDigest': claimNameDigest.toString(),
     'salt': saltToFieldElement(salt).toString(),
     'value': valueToFieldElement(claimValue).toString(),
   };
 
   print(
     'ClaimThreshold circuit inputs '
-    '(expected outputs: digest=$digest, satisfies=1):',
+    '(expected outputs: digest=$digest, claimNameDigestOut=$claimNameDigest):',
   );
   print(
     const JsonEncoder.withIndent('  ').convert(claimThresholdCircuitInputs),
   );
+
+  // A presentation that carries the resulting proof is verified fail-closed:
+  // see "3. Verifier: Verify a Presentation" in README.md.
 }

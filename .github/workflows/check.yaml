@@ -3,7 +3,7 @@ on:
   pull_request:
 jobs:
   dart-pipeline:
-    uses: affinidi/pipeline-dart/.github/workflows/check.yaml@main
+    uses: affinidi/pipeline-dart/.github/workflows/check.yaml@09fa35547ead0582193a159eef0ef6d7cab6764c # main
     secrets: inherit
     with:
       flutter-version: 3.38.1
