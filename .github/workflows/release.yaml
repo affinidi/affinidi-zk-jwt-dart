@@ -3,9 +3,18 @@ on:
   push:
     branches:
       - main
+# The called workflow pushes with the release bot's app token, and its
+# scanner only checks the code out, so the workflow token only needs read.
+permissions:
+  contents: read
 jobs:
   dart-pipeline:
-    uses: affinidi/pipeline-dart/.github/workflows/release.yaml@feat/dart_template
+    # Pinned to a commit so moving a branch cannot change what runs here.
+    # This does not pin what the called workflow calls in turn (for example
+    # its security scanner at @main), which still gets every secret. It
+    # declares no `secrets:` block, so an explicit list is not accepted; keep
+    # `inherit` until it does.
+    uses: affinidi/pipeline-dart/.github/workflows/release.yaml@749ff543701eaff01796169ec8787aed95acbdb8 # feat/dart_template
     secrets: inherit
     with:
       dry-run: true
